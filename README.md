@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/richardwooding/cec-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/richardwooding/cec-rs/actions/workflows/ci.yml)
 [![vivid](https://github.com/richardwooding/cec-rs/actions/workflows/vivid.yml/badge.svg)](https://github.com/richardwooding/cec-rs/actions/workflows/vivid.yml)
+[![crates.io](https://img.shields.io/crates/v/cec-playback.svg)](https://crates.io/crates/cec-playback)
+[![docs.rs](https://img.shields.io/docsrs/cec-playback)](https://docs.rs/cec-playback)
 
 A small HDMI-CEC playback device for Linux, in Rust, with no libcec. It
 drives the kernel's CEC framework (`/dev/cecN`) with ioctls, so there is no

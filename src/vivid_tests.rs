@@ -17,6 +17,7 @@
 //! The tests share one physical bus, so each holds [`BUS`] for its whole
 //! run; they can run alongside the other unit tests.
 
+use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
@@ -39,11 +40,11 @@ static BUS: Mutex<()> = Mutex::new(());
 const PLAYBACK: LogicalAddr = LogicalAddr::PLAYBACK_1;
 const TV: LogicalAddr = LogicalAddr::TV;
 const OUR_PHYS: PhysAddr = PhysAddr(0x1000);
-/// `Options::osd_name`.
-const OSD_NAME: &str = "vivid test";
-/// The name given to the kernel at claim time. Different from [`OSD_NAME`]
-/// to show which of the two the TV gets.
+/// The name given to [`Adapter::open`].
 const ADAPTER_OSD_NAME: &str = "vivid adapter";
+/// An `Options::osd_name` different from [`ADAPTER_OSD_NAME`], to show
+/// which of the two the TV gets.
+const OPTIONS_OSD_NAME: &str = "vivid options";
 
 /// How long to wait for anything that should happen "now". Generous: the
 /// bus is slow (a 4-byte frame takes ~100 ms) and CI machines are slower.
@@ -117,6 +118,35 @@ fn env(test: &str) -> Option<Env> {
         playback: playback.into(),
         hotplug,
     })
+}
+
+thread_local! {
+    static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Records warnings per thread, for the tests that check one is logged.
+struct CaptureLogger;
+
+impl log::Log for CaptureLogger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Warn
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            WARNINGS.with(|w| w.borrow_mut().push(r.args().to_string()));
+        }
+    }
+    fn flush(&self) {}
+}
+
+static LOGGER: CaptureLogger = CaptureLogger;
+
+/// Returns (and clears) the warnings logged on this thread so far.
+fn take_warnings() -> Vec<String> {
+    // Only these tests set a logger in the crate's test binary.
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Warn);
+    WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
 }
 
 fn lock_bus() -> MutexGuard<'static, ()> {
@@ -299,10 +329,10 @@ struct Player {
 }
 
 impl Player {
-    /// Opens the playback adapter, starts `run`, and waits until it is
-    /// connected.
-    fn start(env: &Env) -> Player {
-        let (device, events) = open_device(env);
+    /// Opens the playback adapter with OSD name `name`, starts `run` on a
+    /// device with `opts`, and waits until it is connected.
+    fn start_with(env: &Env, name: &str, opts: Options) -> Player {
+        let (device, events) = open_device_with(env, name, opts);
         let stop = StopToken::new();
         let runner = {
             let (device, stop) = (device.clone(), stop.clone());
@@ -334,19 +364,32 @@ impl Drop for Player {
 }
 
 fn open_device(env: &Env) -> (Arc<Device<Adapter>>, Receiver<Event>) {
-    let adapter = Adapter::open(&env.playback, ADAPTER_OSD_NAME)
+    open_device_with(env, ADAPTER_OSD_NAME, Options::default())
+}
+
+fn open_device_with(
+    env: &Env,
+    name: &str,
+    opts: Options,
+) -> (Arc<Device<Adapter>>, Receiver<Event>) {
+    let adapter = Adapter::open(&env.playback, name)
         .unwrap_or_else(|e| panic!("open {}: {e}", env.playback.display()));
     let (tx, rx) = mpsc::channel();
-    let opts = Options {
-        osd_name: OSD_NAME.into(),
-        wake_tv: false,
-    };
     (Arc::new(Device::new(adapter, opts, tx)), rx)
 }
 
 /// Brings up the TV and a running player, and clears out the traffic the
 /// address claims produced.
 fn setup(test: &str) -> Option<(MutexGuard<'static, ()>, Env, Tv, Player)> {
+    setup_with(test, ADAPTER_OSD_NAME, Options::default())
+}
+
+/// [`setup`] with the given adapter name and options.
+fn setup_with(
+    test: &str,
+    name: &str,
+    opts: Options,
+) -> Option<(MutexGuard<'static, ()>, Env, Tv, Player)> {
     let env = env(test)?;
     let guard = lock_bus();
     // A failed hotplug test could have left the output unplugged.
@@ -354,9 +397,28 @@ fn setup(test: &str) -> Option<(MutexGuard<'static, ()>, Env, Tv, Player)> {
         set_connected(h, h.connect);
     }
     let tv = Tv::open(&env);
-    let player = Player::start(&env);
+    let player = Player::start_with(&env, name, opts);
     tv.drain();
     Some((guard, env, tv, player))
+}
+
+/// Asks the playback device for its OSD name and returns every
+/// `<Set OSD Name>` it sent before answering a following power status
+/// query (so a second, duplicate reply would show up).
+fn ask_osd_names(tv: &Tv) -> Vec<Vec<u8>> {
+    tv.send(Opcode::GiveOsdName, PLAYBACK, &[]);
+    tv.send(Opcode::GiveDevicePowerStatus, PLAYBACK, &[]);
+    let deadline = Instant::now() + TIMEOUT;
+    let mut names = Vec::new();
+    loop {
+        let m = tv.recv(deadline).expect("no <Report Power Status>");
+        match m.opcode {
+            Some(Opcode::SetOsdName) if m.initiator == PLAYBACK => names.push(m.operands),
+            Some(Opcode::ReportPowerStatus) if m.initiator == PLAYBACK => break,
+            _ => {}
+        }
+    }
+    names
 }
 
 /// Sets the TV input's `is_connected_to` control (vivid hotplug).
@@ -413,19 +475,7 @@ fn vivid_answers_queries() {
     // In follower mode the kernel CEC core answers <Give OSD Name> itself,
     // with the name given at claim time, and doesn't pass the query on:
     // exactly one reply, carrying the adapter's name.
-    tv.send(Opcode::GiveOsdName, PLAYBACK, &[]);
-    tv.send(Opcode::GiveDevicePowerStatus, PLAYBACK, &[]);
-    let deadline = Instant::now() + TIMEOUT;
-    let mut names = Vec::new();
-    loop {
-        let m = tv.recv(deadline).expect("no <Report Power Status>");
-        match m.opcode {
-            Some(Opcode::SetOsdName) if m.initiator == PLAYBACK => names.push(m.operands),
-            Some(Opcode::ReportPowerStatus) if m.initiator == PLAYBACK => break,
-            _ => {}
-        }
-    }
-    assert_eq!(names, [ADAPTER_OSD_NAME.as_bytes()]);
+    assert_eq!(ask_osd_names(&tv), [ADAPTER_OSD_NAME.as_bytes()]);
 
     tv.send(Opcode::GiveDevicePowerStatus, PLAYBACK, &[]);
     let m = tv.expect(PLAYBACK, TV, Opcode::ReportPowerStatus);
@@ -442,6 +492,62 @@ fn vivid_answers_queries() {
     let m = tv.expect(PLAYBACK, LogicalAddr::BROADCAST, Opcode::ReportPhysicalAddr);
     assert_eq!(m.operands, [0x10, 0x00, 0x04], "1.0.0.0, playback device");
 
+    p.finish().unwrap();
+}
+
+/// The device takes its OSD name from the adapter, so the name it reports
+/// is the one the TV sees.
+#[test]
+fn vivid_osd_name_from_adapter() {
+    let Some((_bus, _env, tv, p)) = setup("vivid_osd_name_from_adapter") else {
+        return;
+    };
+    assert_eq!(p.device.transport().osd_name(), ADAPTER_OSD_NAME);
+    assert_eq!(p.device.osd_name(), ADAPTER_OSD_NAME);
+    assert_eq!(ask_osd_names(&tv), [ADAPTER_OSD_NAME.as_bytes()]);
+    p.finish().unwrap();
+}
+
+/// An `Options::osd_name` that differs from the adapter's is overridden
+/// (the TV sees the adapter's) and logged.
+#[test]
+fn vivid_osd_name_mismatch() {
+    take_warnings();
+    let opts = Options {
+        osd_name: OPTIONS_OSD_NAME.into(),
+        ..Options::default()
+    };
+    // Device::new runs on this thread, so its warning lands in this
+    // thread's capture.
+    let Some((_bus, _env, tv, p)) = setup_with("vivid_osd_name_mismatch", ADAPTER_OSD_NAME, opts)
+    else {
+        return;
+    };
+    let warnings = take_warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("the TV sees the adapter's")
+                && w.contains(ADAPTER_OSD_NAME)
+                && w.contains(OPTIONS_OSD_NAME)),
+        "no mismatch warning; got {warnings:?}"
+    );
+    assert_eq!(p.device.osd_name(), ADAPTER_OSD_NAME);
+    assert_eq!(ask_osd_names(&tv), [ADAPTER_OSD_NAME.as_bytes()]);
+    p.finish().unwrap();
+}
+
+/// With no name the adapter claims "Linux" (with an empty name the kernel
+/// would feature-abort `<Give OSD Name>`).
+#[test]
+fn vivid_osd_name_default() {
+    let Some((_bus, _env, tv, p)) = setup_with("vivid_osd_name_default", "", Options::default())
+    else {
+        return;
+    };
+    assert_eq!(p.device.transport().osd_name(), "Linux");
+    assert_eq!(p.device.osd_name(), "Linux");
+    assert_eq!(ask_osd_names(&tv), [b"Linux".as_slice()]);
     p.finish().unwrap();
 }
 

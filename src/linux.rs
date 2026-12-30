@@ -5,7 +5,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::device::truncate_osd_name;
+use crate::device::{truncate_osd_name, DEFAULT_OSD_NAME};
 use crate::sys::*;
 use crate::{Error, LogicalAddr, Message, PhysAddr, Received, State, Transport};
 
@@ -28,14 +28,18 @@ unsafe fn ioctl<T>(fd: RawFd, req: u32, arg: *mut T) -> io::Result<()> {
 #[derive(Debug)]
 pub struct Adapter {
     file: File,
+    osd_name: String,
 }
 
 impl Adapter {
     /// Opens a CEC device node (e.g. `/dev/cec0`) and claims a playback
-    /// logical address with the given OSD name (cut to 14 bytes). The
-    /// kernel answers `<Give OSD Name>` with this name itself, so it is
-    /// the one the TV shows, whatever [`Options::osd_name`](crate::Options)
-    /// says.
+    /// logical address with the given OSD name, the name the TV shows for
+    /// this device: at most [`MAX_OSD_NAME_LEN`](crate::MAX_OSD_NAME_LEN)
+    /// bytes (longer names are cut on a character boundary); an empty name
+    /// becomes `"Linux"`. The kernel answers the TV's `<Give OSD Name>`
+    /// with it, so a [`Device`](crate::Device) on this adapter uses it too
+    /// (see [`Adapter::osd_name`]); there is no need to set
+    /// [`Options::osd_name`](crate::Options::osd_name).
     ///
     /// The kernel claims the address in the background; the result arrives
     /// as a state change ([`Received::State`]).
@@ -46,12 +50,21 @@ impl Adapter {
             .custom_flags(libc::O_NONBLOCK)
             .open(path)
             .map_err(|e| Error::io("open", e))?;
-        let a = Adapter { file };
+        let mut a = Adapter {
+            file,
+            osd_name: String::new(),
+        };
         let mut mode = CEC_MODE_INITIATOR | CEC_MODE_FOLLOWER;
         // SAFETY: CEC_S_MODE takes a __u32.
         unsafe { ioctl(a.fd(), CEC_S_MODE, &mut mode) }.map_err(|e| Error::io("set mode", e))?;
         a.claim(osd_name)?;
         Ok(a)
+    }
+
+    /// The OSD name the adapter claimed (after cutting and defaulting),
+    /// which the kernel answers the TV's `<Give OSD Name>` with.
+    pub fn osd_name(&self) -> &str {
+        &self.osd_name
     }
 
     fn fd(&self) -> RawFd {
@@ -70,7 +83,7 @@ impl Adapter {
         unsafe { ioctl(self.fd(), CEC_ADAP_S_LOG_ADDRS, la) }
     }
 
-    fn claim(&self, osd_name: &str) -> Result<(), Error> {
+    fn claim(&mut self, osd_name: &str) -> Result<(), Error> {
         let cur = self
             .get_log_addrs()
             .map_err(|e| Error::io("get log addrs", e))?;
@@ -86,15 +99,21 @@ impl Adapter {
             flags: CEC_LOG_ADDRS_FL_ALLOW_UNREG_FALLBACK,
             ..CecLogAddrs::default()
         };
-        let name = truncate_osd_name(osd_name).as_bytes();
-        la.osd_name[..name.len()].copy_from_slice(name);
+        let name = match truncate_osd_name(osd_name) {
+            // With no name the kernel feature-aborts <Give OSD Name>.
+            "" => DEFAULT_OSD_NAME,
+            name => name,
+        };
+        la.osd_name[..name.len()].copy_from_slice(name.as_bytes());
         la.primary_device_type[0] = CEC_OP_PRIM_DEVTYPE_PLAYBACK;
         la.log_addr_type[0] = CEC_LOG_ADDR_TYPE_PLAYBACK;
         la.all_device_types[0] = CEC_OP_ALL_DEVTYPE_PLAYBACK;
         // Non-blocking fd: the kernel claims the address in the background
         // and reports it with a state-change event.
         self.set_log_addrs(&mut la)
-            .map_err(|e| Error::io("set log addrs", e))
+            .map_err(|e| Error::io("set log addrs", e))?;
+        self.osd_name = name.to_owned();
+        Ok(())
     }
 
     /// Handles one round of poll results. `Ok(None)` means nothing usable
@@ -214,6 +233,10 @@ impl Transport for Adapter {
             }
         }
         s
+    }
+
+    fn osd_name(&self) -> Option<&str> {
+        Some(&self.osd_name)
     }
 }
 

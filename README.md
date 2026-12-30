@@ -53,7 +53,7 @@ use cec_playback::{Adapter, Device, Event, Options, StopToken};
 fn main() -> Result<(), cec_playback::Error> {
     let adapter = Adapter::open("/dev/cec0", "Living room")?;
     let (tx, events) = mpsc::sync_channel(32);
-    let opts = Options { osd_name: "Living room".into(), wake_tv: true };
+    let opts = Options { wake_tv: true, ..Options::default() };
     let device = Arc::new(Device::new(adapter, opts, tx));
 
     let stop = StopToken::new();
@@ -72,6 +72,13 @@ fn main() -> Result<(), cec_playback::Error> {
     Ok(())
 }
 ```
+
+The name passed to `Adapter::open` (at most 14 bytes, default `Linux`) is
+the name the TV shows: the kernel answers the TV's `<Give OSD Name>` with
+it, and the `Device` takes it from the adapter, so you give it once.
+`Options::osd_name` is for your own `Transport`s; if you set it to
+something else with an `Adapter`, the adapter's name still wins and
+`Device::new` logs a warning.
 
 `Device::run` blocks in a `poll()` loop; `StopToken::stop` makes it return
 within 250 ms. The device is `Sync`, so other threads can call

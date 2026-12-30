@@ -41,11 +41,12 @@ fn main() -> ExitCode {
     };
 
     let (tx, events) = mpsc::sync_channel(32);
+    // The device takes its OSD name from the adapter.
     let device = Device::new(
         adapter,
         Options {
-            osd_name: name,
             wake_tv: wake,
+            ..Options::default()
         },
         tx,
     );

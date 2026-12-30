@@ -18,6 +18,11 @@ impl Adapter {
         let _ = (path, osd_name);
         Err(Error::Unsupported)
     }
+
+    /// The OSD name the adapter claimed. Unreachable on this platform.
+    pub fn osd_name(&self) -> &str {
+        match self.never {}
+    }
 }
 
 impl Transport for Adapter {
@@ -28,6 +33,9 @@ impl Transport for Adapter {
         match self.never {}
     }
     fn state(&self) -> State {
+        match self.never {}
+    }
+    fn osd_name(&self) -> Option<&str> {
         match self.never {}
     }
 }

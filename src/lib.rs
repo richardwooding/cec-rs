@@ -23,7 +23,7 @@
 //!
 //! let adapter = Adapter::open("/dev/cec0", "Living room")?;
 //! let (tx, rx) = mpsc::sync_channel(32);
-//! let opts = Options { osd_name: "Living room".into(), wake_tv: true };
+//! let opts = Options { wake_tv: true, ..Options::default() };
 //! let device = Device::new(adapter, opts, tx);
 //! std::thread::spawn(move || device.run(&StopToken::new()));
 //! for ev in rx {

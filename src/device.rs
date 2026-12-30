@@ -13,6 +13,9 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Longest OSD name CEC carries, in bytes.
 pub const MAX_OSD_NAME_LEN: usize = 14;
 
+/// The OSD name used when none is given.
+pub(crate) const DEFAULT_OSD_NAME: &str = "Linux";
+
 /// The adapter's address state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct State {
@@ -57,6 +60,11 @@ pub enum Received {
 /// Methods take `&self` so that a [`Device`] can transmit (for example from
 /// [`Device::one_touch_play`] on another thread) while [`Device::run`] is
 /// waiting in [`receive`](Transport::receive).
+///
+/// A transport whose adapter answers `<Give OSD Name>` itself, as the
+/// kernel does for an [`Adapter`](crate::Adapter), should also implement
+/// [`osd_name`](Transport::osd_name), so that the name is given in one
+/// place (see [`Options::osd_name`]).
 pub trait Transport: Send + Sync {
     /// Waits up to `timeout` for a message or a state change. Returns
     /// `Ok(None)` if nothing arrived in time; it may also return `Ok(None)`
@@ -68,6 +76,14 @@ pub trait Transport: Send + Sync {
 
     /// Returns the current addresses.
     fn state(&self) -> State;
+
+    /// The OSD name the adapter itself answers `<Give OSD Name>` with, if
+    /// it does. [`Device::new`] uses it in preference to
+    /// [`Options::osd_name`], since it is the name the TV sees. The default
+    /// returns `None`: the [`Device`] answers the query.
+    fn osd_name(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl<T: Transport + ?Sized> Transport for Arc<T> {
@@ -79,6 +95,9 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
     }
     fn state(&self) -> State {
         (**self).state()
+    }
+    fn osd_name(&self) -> Option<&str> {
+        (**self).osd_name()
     }
 }
 
@@ -161,30 +180,25 @@ impl<F: Fn(Event) + Send + Sync + 'static> EventSink for FnSink<F> {
 }
 
 /// Configures a [`Device`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
-    /// The name this device answers `<Give OSD Name>` with. At most
-    /// [`MAX_OSD_NAME_LEN`] bytes; longer names are cut. An empty name
-    /// becomes `"Linux"`.
+    /// The name the TV shows for this device, for transports that have no
+    /// name of their own. At most [`MAX_OSD_NAME_LEN`] bytes; longer names
+    /// are cut on a character boundary. CEC expects ASCII, so other
+    /// characters may not display. Empty (the default) means unset.
     ///
-    /// With the Linux [`Adapter`](crate::Adapter) the kernel answers
-    /// `<Give OSD Name>` itself, with the name passed to
-    /// [`Adapter::open`](crate::Adapter::open), and never passes the query
-    /// on; so that is the name the TV shows. Use the same name for both.
-    /// This one is used by other [`Transport`]s.
+    /// Leave it empty with an [`Adapter`](crate::Adapter): the kernel
+    /// answers the TV's `<Give OSD Name>` with the name passed to
+    /// [`Adapter::open`](crate::Adapter::open), and the [`Device`] takes
+    /// that name from the transport ([`Transport::osd_name`]). If both are
+    /// set and differ, the transport's name wins, since it is the one the
+    /// TV sees, and [`Device::new`] logs a warning. With a transport that
+    /// has no name of its own, the device answers `<Give OSD Name>` with
+    /// this name, or `"Linux"` if it is empty.
     pub osd_name: String,
     /// Power the TV on and switch it to our input when a sink is connected
     /// (One Touch Play).
     pub wake_tv: bool,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Options {
-            osd_name: "Linux".to_owned(),
-            wake_tv: false,
-        }
-    }
 }
 
 /// Cuts `name` to at most [`MAX_OSD_NAME_LEN`] bytes on a character boundary.
@@ -197,6 +211,28 @@ pub(crate) fn truncate_osd_name(name: &str) -> &str {
         end -= 1;
     }
     &name[..end]
+}
+
+/// Picks a [`Device`]'s OSD name: the transport's if it has one (that is
+/// what the TV sees), else the option, else [`DEFAULT_OSD_NAME`].
+fn resolve_osd_name(own: Option<&str>, opt: &str) -> String {
+    let own = truncate_osd_name(own.unwrap_or(""));
+    let opt = truncate_osd_name(opt);
+    let name = match (own, opt) {
+        ("", "") => DEFAULT_OSD_NAME,
+        ("", opt) => opt,
+        (own, "") => own,
+        (own, opt) => {
+            if own != opt {
+                log::warn!(
+                    "cec: Options::osd_name {opt:?} differs from the adapter's OSD name {own:?}; \
+                     the TV sees the adapter's"
+                );
+            }
+            own
+        }
+    };
+    name.to_owned()
 }
 
 /// Stops [`Device::run`]. Clones share the same flag.
@@ -243,7 +279,7 @@ struct Inner {
 ///
 /// let adapter = Adapter::open("/dev/cec0", "Living room")?;
 /// let (tx, rx) = mpsc::sync_channel(32);
-/// let opts = Options { osd_name: "Living room".into(), wake_tv: true };
+/// let opts = Options { wake_tv: true, ..Options::default() };
 /// let device = Arc::new(Device::new(adapter, opts, tx));
 /// let stop = StopToken::new();
 /// let runner = {
@@ -279,11 +315,13 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Device<T> {
 
 impl<T: Transport> Device<T> {
     /// Wraps a transport. Events go to `sink`.
+    ///
+    /// The OSD name is the transport's ([`Transport::osd_name`]) if it has
+    /// one, else [`Options::osd_name`], else `"Linux"`. If the transport's
+    /// name and the option are both set and differ, the transport's wins
+    /// and a warning is logged.
     pub fn new(transport: T, options: Options, sink: impl EventSink) -> Self {
-        let osd_name = match options.osd_name.as_str() {
-            "" => "Linux".to_owned(),
-            name => truncate_osd_name(name).to_owned(),
-        };
+        let osd_name = resolve_osd_name(transport.osd_name(), &options.osd_name);
         Device {
             transport,
             osd_name,
@@ -296,6 +334,13 @@ impl<T: Transport> Device<T> {
     /// The transport.
     pub fn transport(&self) -> &T {
         &self.transport
+    }
+
+    /// The name the TV shows for this device: the one it answers
+    /// `<Give OSD Name>` with, and with an [`Adapter`](crate::Adapter) the
+    /// one the kernel answers with.
+    pub fn osd_name(&self) -> &str {
+        &self.osd_name
     }
 
     /// Processes messages until `stop` is stopped (returns `Ok`) or the

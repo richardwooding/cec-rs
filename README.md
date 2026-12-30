@@ -1,0 +1,199 @@
+# cec-playback
+
+[![CI](https://github.com/richardwooding/cec-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/richardwooding/cec-rs/actions/workflows/ci.yml)
+[![vivid](https://github.com/richardwooding/cec-rs/actions/workflows/vivid.yml/badge.svg)](https://github.com/richardwooding/cec-rs/actions/workflows/vivid.yml)
+
+A small HDMI-CEC playback device for Linux, in Rust, with no libcec. It
+drives the kernel's CEC framework (`/dev/cecN`) with ioctls, so there is no
+C library to install or link, no bindgen and no build script: it
+cross-compiles like any Rust crate and works with any adapter that has a
+kernel driver: the Raspberry Pi's HDMI ports, other single-board computers,
+and Pulse-Eight USB adapters (`pulse8-cec`).
+
+```toml
+[dependencies]
+cec-playback = "0.1"
+```
+
+A Rust port of the Go package
+[github.com/richardwooding/cec](https://github.com/richardwooding/cec), with
+the same scope and behaviour.
+
+## What it does
+
+A `Device` claims a playback logical address and handles what a media
+player needs:
+
+- **Remote keys:** the TV forwards its remote's buttons; you get a press and
+  a release event for each, as a `Key` (`Key::Select`, `Key::Up`,
+  `Key::RootMenu`, `Key::Back`, `Key::Play`…). Codes without a name arrive
+  as `Key::Other(code)`.
+- **One Touch Play:** wake the TV and switch it to your input, on demand
+  (`one_touch_play`) or automatically when the TV is connected
+  (`Options::wake_tv`).
+- **Standby:** put the TV to sleep (`standby_tv`), and get `Event::Standby`
+  when the TV goes to standby.
+- **Active source:** `Event::ActiveSource` / `Event::InactiveSource` when the
+  TV switches to or away from your input; `is_active()` reports the current
+  state.
+- **Connection:** `Event::Connected` / `Event::Disconnected` as the HDMI link
+  comes and goes (the TV is turned off and on, the cable is replugged).
+- Answers the TV's queries: OSD name (the name the TV shows for your
+  device), power status and menu status, and feature-aborts the rest.
+
+It isn't a full libcec replacement: no recording devices, tuners, audio
+systems or bus scanning.
+
+## Example
+
+```rust
+use std::sync::{mpsc, Arc};
+use cec_playback::{Adapter, Device, Event, Options, StopToken};
+
+fn main() -> Result<(), cec_playback::Error> {
+    let adapter = Adapter::open("/dev/cec0", "Living room")?;
+    let (tx, events) = mpsc::sync_channel(32);
+    let opts = Options { osd_name: "Living room".into(), wake_tv: true };
+    let device = Arc::new(Device::new(adapter, opts, tx));
+
+    let stop = StopToken::new();
+    std::thread::spawn({
+        let (device, stop) = (device.clone(), stop.clone());
+        move || device.run(&stop)
+    });
+
+    for ev in events {
+        match ev {
+            Event::Key { key, pressed: true } => println!("pressed {key}"),
+            Event::Standby => println!("the TV went to standby"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+```
+
+`Device::run` blocks in a `poll()` loop; `StopToken::stop` makes it return
+within 250 ms. The device is `Sync`, so other threads can call
+`one_touch_play` or `standby_tv` while it runs. Events go to anything that
+implements `EventSink`: a `std::sync::mpsc` sender (a full `SyncSender`
+drops events with a warning rather than blocking), a closure wrapped in
+`FnSink`, or, with the `tokio` feature, a tokio mpsc sender.
+
+With the `tokio` feature, `Device::<Adapter>::run_async` waits on the
+device with tokio's `AsyncFd` instead of a thread; cancel it by dropping
+the future.
+
+[`examples/remote.rs`](examples/remote.rs) prints the keys you press:
+
+```sh
+cargo run --example remote -- --wake
+```
+
+## Cross-compiling for a Raspberry Pi
+
+For 64-bit Raspberry Pi OS:
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+# A linker for the target, e.g. on Debian/Ubuntu:
+#   sudo apt install gcc-aarch64-linux-gnu
+# and in .cargo/config.toml:
+#   [target.aarch64-unknown-linux-gnu]
+#   linker = "aarch64-linux-gnu-gcc"
+cargo build --release --target aarch64-unknown-linux-gnu --example remote
+scp target/aarch64-unknown-linux-gnu/release/examples/remote pi.local:
+ssh pi.local ./remote --wake
+```
+
+[`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) or
+[`cross`](https://github.com/cross-rs/cross) avoid installing a separate
+linker (`cargo zigbuild --release --target aarch64-unknown-linux-gnu`).
+Use `armv7-unknown-linux-gnueabihf` for 32-bit Raspberry Pi OS.
+
+## Requirements
+
+- Linux with the CEC framework (`CONFIG_CEC_CORE`, present in Raspberry Pi
+  OS and most distribution kernels) and a CEC device node, usually
+  `/dev/cec0`. On a Raspberry Pi 4 or 5 that's the HDMI port nearest the
+  power socket.
+- Read/write access to the device: on Raspberry Pi OS, membership of the
+  `video` group.
+- Nothing else may hold the adapter in exclusive mode: stop `cec-client`,
+  Kodi or other CEC software first.
+- Rust 1.74 or later (the `tokio` feature follows tokio's MSRV, currently
+  1.85).
+
+On other platforms `Adapter::open` returns `Error::Unsupported`. The message
+types and `Device` still build, so you can test your code with your own
+`Transport`.
+
+## Testing against vivid
+
+`cargo test` runs the protocol logic against a fake transport. The crate
+also has integration tests that drive the real Linux adapter code against
+the kernel's [`vivid`](https://docs.kernel.org/admin-guide/media/vivid.html)
+test driver, which can emulate an HDMI input and an HDMI output, each with
+a CEC adapter, wired to each other. A small TV emulator (raw ioctls on the
+input's adapter, logical address 0, physical address 0.0.0.0) talks to a
+`Device` on the output's adapter (1.0.0.0) and checks the address claim,
+OSD name, power and menu status replies, remote keys, active source
+tracking, standby, One Touch Play, `<Feature Abort>`, hotplug, `StopToken`
+and, with `--features tokio`, `run_async`.
+
+The tests skip themselves unless these are set:
+
+| Variable | Meaning |
+|---|---|
+| `CEC_TEST_TV` | the HDMI input's CEC node (acts as the TV) |
+| `CEC_TEST_PLAYBACK` | the HDMI output's CEC node (the device under test) |
+| `CEC_TEST_VIDEO` | optional, for the hotplug tests: the input's capture node |
+| `CEC_TEST_CONNECT` | with `CEC_TEST_VIDEO`: the value of its `hdmi_..._is_connected_to` control that connects the output |
+| `CEC_TEST_CTRL` | optional: that control's id (default `0x00f0f071`) |
+| `CEC_TEST_REQUIRE` | fail instead of skipping when the first two are unset |
+
+On a Linux host with `v4l-utils` and the vivid module (Ubuntu:
+`linux-modules-extra-$(uname -r)`):
+
+```sh
+eval "$(sudo VIVID_CHMOD=1 scripts/vivid-setup.sh)"
+cargo test --all-features --lib vivid -- --test-threads=1
+```
+
+`vivid-setup.sh` loads vivid with one HDMI input and one HDMI output,
+connects them and prints the variables above. `VIVID_CHMOD=1` makes the
+three (virtual) device nodes accessible to your user. The tests take a
+lock on the bus, so they don't interfere with each other even without
+`--test-threads=1`, but they must not share the adapters with anything else
+(such as `cec-ctl --monitor` in follower mode, or a second test run).
+
+From macOS (or anywhere vivid lives in a VM, such as a podman machine),
+`scripts/test-vivid.sh` runs them in a `rust:1` container with the device
+nodes passed through; it reads the same variables:
+
+```sh
+CEC_TEST_TV=/dev/cec0 CEC_TEST_PLAYBACK=/dev/cec1 \
+CEC_TEST_VIDEO=/dev/video0 CEC_TEST_CONNECT=2 \
+scripts/test-vivid.sh --all-features
+```
+
+The CI workflow runs them the same way on `ubuntu-latest`.
+
+## Dependencies
+
+[`log`](https://docs.rs/log) for diagnostics and, on Linux only,
+[`libc`](https://docs.rs/libc) for `ioctl` and `poll`. `tokio` is optional.
+
+## Status
+
+v0.x: the API may still change. The Linux adapter has not yet been tested
+against real CEC hardware, only against the kernel's virtual vivid adapters
+(see above), which run the same kernel CEC core; the protocol logic is covered by unit tests
+ported from the Go package (which was tested on a Raspberry Pi 4 with a
+Skyworth TV, and against Samsung TV message captures), and the kernel
+struct layouts and ioctl numbers are checked by tests. Reports from real
+TVs and adapters are welcome.
+
+## Licence
+
+MIT

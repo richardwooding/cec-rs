@@ -1,0 +1,51 @@
+mod common;
+
+use cec_playback::{Event, Key, Opcode, Options};
+use common::{drain, frame, new_test_device};
+
+#[test]
+fn key_display() {
+    for (k, want) in [
+        (Key::Select, "Select"),
+        (Key::RootMenu, "RootMenu"),
+        (Key::Back, "Back"),
+        (Key::Digit7, "7"),
+        (Key::ThreeDMode, "3DMode"),
+        (Key::from(0xee), "Key(0xee)"),
+    ] {
+        assert_eq!(k.to_string(), want, "{k:?}");
+    }
+}
+
+#[test]
+fn key_codes_round_trip() {
+    for code in 0..=u8::MAX {
+        let k = Key::from_code(code);
+        assert_eq!(k.code(), code);
+        assert_eq!(k.name().is_some(), !matches!(k, Key::Other(_)));
+    }
+    assert_eq!(Key::from(0x91), Key::Back);
+    assert_eq!(Key::Other(0x01), Key::Up, "Other compares by code");
+}
+
+#[test]
+fn unknown_keys_still_arrive() {
+    let (d, _, ev) = new_test_device(Options::default());
+    d.handle(&frame(&[0x04, Opcode::UserControlPressed.code(), 0xee]));
+    d.handle(&frame(&[0x04, Opcode::UserControlReleased.code()]));
+    let got = drain(&ev);
+    assert_eq!(
+        got,
+        [
+            Event::Connected,
+            Event::Key {
+                key: Key::Other(0xee),
+                pressed: true
+            },
+            Event::Key {
+                key: Key::Other(0xee),
+                pressed: false
+            },
+        ]
+    );
+}

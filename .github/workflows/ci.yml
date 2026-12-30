@@ -1,0 +1,35 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: aarch64-unknown-linux-gnu, armv7-unknown-linux-gnueabihf, aarch64-apple-darwin
+      - run: cargo fmt --check
+      - run: cargo test --all-features
+      - run: cargo clippy --all-targets --all-features
+      - run: cargo doc --no-deps --all-features
+      - name: Check for Linux arm64, arm and macOS (stub)
+        run: |
+          cargo clippy --all-targets --all-features --target aarch64-unknown-linux-gnu
+          cargo check --all-targets --all-features --target armv7-unknown-linux-gnueabihf
+          cargo check --all-targets --all-features --target aarch64-apple-darwin
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.74
+      # Default features only: the tokio feature follows tokio's MSRV (1.85).
+      # Cargo 1.74 can't read a v4 lockfile, so resolve afresh.
+      - run: rm -f Cargo.lock && cargo test

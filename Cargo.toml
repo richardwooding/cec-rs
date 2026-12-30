@@ -1,0 +1,29 @@
+[package]
+name = "cec-playback"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "A small HDMI-CEC playback device for Linux on the kernel CEC framework (/dev/cecN): no libcec"
+license = "MIT"
+repository = "https://github.com/richardwooding/cec-rs"
+readme = "README.md"
+keywords = ["cec", "hdmi", "hdmi-cec", "raspberry-pi", "remote"]
+categories = ["hardware-support", "os::linux-apis"]
+exclude = [".github"]
+
+[features]
+default = []
+## `Device::run_async` on a tokio runtime, and `EventSink` for tokio channels.
+tokio = ["dep:tokio"]
+
+[dependencies]
+log = "0.4"
+tokio = { version = "1.55.1", optional = true, default-features = false, features = ["net", "rt", "sync"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.139"
+
+[package.metadata.docs.rs]
+all-features = true
+default-target = "aarch64-unknown-linux-gnu"
+targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]

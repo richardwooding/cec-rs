@@ -1,0 +1,42 @@
+use std::convert::Infallible;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::{Error, Message, Received, State, Transport};
+
+/// The Linux CEC adapter. Unavailable on this platform: [`Adapter::open`]
+/// always returns [`Error::Unsupported`], and no value of this type can
+/// exist.
+#[derive(Debug)]
+pub struct Adapter {
+    never: Infallible,
+}
+
+impl Adapter {
+    /// Always fails with [`Error::Unsupported`] on non-Linux platforms.
+    pub fn open(path: impl AsRef<Path>, osd_name: &str) -> Result<Self, Error> {
+        let _ = (path, osd_name);
+        Err(Error::Unsupported)
+    }
+}
+
+impl Transport for Adapter {
+    fn receive(&self, _timeout: Duration) -> Result<Option<Received>, Error> {
+        match self.never {}
+    }
+    fn transmit(&self, _msg: &Message) -> Result<(), Error> {
+        match self.never {}
+    }
+    fn state(&self) -> State {
+        match self.never {}
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl crate::Device<Adapter> {
+    /// Processes messages on a tokio runtime. Unavailable on this
+    /// platform (an [`Adapter`] cannot be opened).
+    pub async fn run_async(&self) -> Result<(), Error> {
+        match self.transport.never {}
+    }
+}

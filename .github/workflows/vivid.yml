@@ -1,0 +1,43 @@
+name: vivid
+# Integration tests against real kernel CEC adapters: the vivid test
+# driver's virtual HDMI input (TV) and output (us). See "Testing against
+# vivid" in README.md and scripts/.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly, to catch runner kernel or image changes that break vivid.
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  vivid:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Load vivid
+        shell: bash
+        run: |
+          sudo apt-get update
+          # vivid is in linux-modules-extra up to Ubuntu 24.04 and in the
+          # base linux-modules package (already installed) from 26.04.
+          extra="linux-modules-extra-$(uname -r)"
+          if apt-cache show "$extra" >/dev/null 2>&1; then
+            sudo apt-get install -y "$extra"
+          fi
+          sudo apt-get install -y v4l-utils
+          modinfo vivid >/dev/null
+          sudo VIVID_CHMOD=1 scripts/vivid-setup.sh | tee vivid.env
+          sed 's/^export //' vivid.env >> "$GITHUB_ENV"
+      - name: Integration tests
+        env:
+          CEC_TEST_REQUIRE: 1 # fail rather than skip if the setup went wrong
+        run: cargo test --lib vivid -- --test-threads=1 --nocapture
+      - name: Integration tests (tokio)
+        env:
+          CEC_TEST_REQUIRE: 1
+        run: cargo test --all-features --lib vivid -- --test-threads=1 --nocapture

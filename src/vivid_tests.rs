@@ -11,8 +11,9 @@
 //! fails the tests instead of skipping them (for CI).
 //!
 //! This is an in-crate `#[cfg(test)]` module rather than a file under
-//! `tests/` so that the TV emulator can use the private kernel ABI in
-//! [`crate::sys`] without making any of it public.
+//! `tests/` so that the TV emulator can use the kernel ABI in
+//! [`crate::sys`] (public as `cec_playback::abi` with the `abi` feature)
+//! whether or not that feature is enabled.
 //!
 //! The tests share one physical bus, so each holds [`BUS`] for its whole
 //! run; they can run alongside the other unit tests.
@@ -31,7 +32,7 @@ use std::time::{Duration, Instant};
 use crate::sys::*;
 use crate::{
     Adapter, Device, Error, Event, Key, LogicalAddr, Message, Opcode, Options, PhysAddr, State,
-    StopToken, Transport, POLL_INTERVAL,
+    StopToken, POLL_INTERVAL,
 };
 
 /// Serialises the tests: they all use the same two adapters.
@@ -50,19 +51,6 @@ const OPTIONS_OSD_NAME: &str = "vivid options";
 /// bus is slow (a 4-byte frame takes ~100 ms) and CI machines are slower.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-// TV logical address constants from cec.h (the crate only needs playback).
-const CEC_LOG_ADDR_TYPE_TV: u8 = 0;
-const CEC_OP_PRIM_DEVTYPE_TV: u8 = 0;
-const CEC_OP_ALL_DEVTYPE_TV: u8 = 0x80;
-
-/// `struct v4l2_control`
-#[repr(C)]
-struct V4l2Control {
-    id: u32,
-    value: i32,
-}
-/// `VIDIOC_S_CTRL = _IOWR('V', 28, struct v4l2_control)`
-const VIDIOC_S_CTRL: u32 = ioc_typed(R | W, b'V', 28, std::mem::size_of::<V4l2Control>());
 /// vivid's `hdmi_000_0_is_connected_to` control on the first HDMI input.
 const DEFAULT_CONNECTED_TO_CTRL: u32 = 0x00f0_f071;
 /// The "None" entry of that menu: nothing connected.
@@ -446,18 +434,12 @@ impl Drop for Replug<'_> {
 }
 
 #[test]
-fn vivid_ioctl_number() {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
-    assert_eq!(VIDIOC_S_CTRL, 0xc008_561c);
-}
-
-#[test]
 fn vivid_claims_playback_address() {
     let Some((_bus, _env, _tv, p)) = setup("vivid_claims_playback_address") else {
         return;
     };
     assert_eq!(
-        p.device.transport().state(),
+        p.device.state(),
         State {
             phys: OUR_PHYS,
             logical: PLAYBACK,
@@ -685,12 +667,12 @@ fn vivid_hotplug() {
     let replug = Replug(h);
     set_connected(h, DISCONNECT_VALUE);
     next_event(&p.events, Event::Disconnected);
-    assert_eq!(p.device.transport().state().phys, PhysAddr::INVALID);
+    assert_eq!(p.device.state().phys, PhysAddr::INVALID);
 
     drop(replug);
     next_event(&p.events, Event::Connected);
     assert_eq!(
-        p.device.transport().state(),
+        p.device.state(),
         State {
             phys: OUR_PHYS,
             logical: PLAYBACK,
@@ -714,7 +696,7 @@ fn vivid_open_while_unplugged() {
     let replug = Replug(h);
     set_connected(h, DISCONNECT_VALUE);
     let (device, events) = open_device(&env);
-    assert_eq!(device.transport().state().phys, PhysAddr::INVALID);
+    assert_eq!(device.state().phys, PhysAddr::INVALID);
     let stop = StopToken::new();
     let runner = {
         let (device, stop) = (device.clone(), stop.clone());
@@ -723,7 +705,7 @@ fn vivid_open_while_unplugged() {
     drop(replug);
     expect_event(&events, Event::Connected);
     assert_eq!(
-        device.transport().state(),
+        device.state(),
         State {
             phys: OUR_PHYS,
             logical: PLAYBACK,
@@ -826,7 +808,7 @@ mod tokio_tests {
         // readiness, or the rest would sit unread with no further wakeup.
         let p = AsyncPlayer::start(&env, |device| {
             let deadline = Instant::now() + TIMEOUT;
-            while !device.transport().state().is_connected() {
+            while !device.state().is_connected() {
                 assert!(Instant::now() < deadline, "playback never claimed");
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -836,7 +818,7 @@ mod tokio_tests {
                 tv.send(Opcode::GiveDevicePowerStatus, PLAYBACK, &[]);
             }
         });
-        assert!(p.device.transport().state().is_connected());
+        assert!(p.device.state().is_connected());
         for _ in 0..3 {
             let m = tv.expect(PLAYBACK, TV, Opcode::ReportPowerStatus);
             assert_eq!(m.operands, [0x00]);

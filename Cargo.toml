@@ -1,6 +1,6 @@
 [package]
 name = "cec-playback"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.74"
 description = "A small HDMI-CEC playback device for Linux on the kernel CEC framework (/dev/cecN): no libcec"
@@ -15,6 +15,9 @@ exclude = [".github"]
 default = []
 ## `Device::run_async` on a tokio runtime, and `EventSink` for tokio channels.
 tokio = ["dep:tokio"]
+## The `abi` module: the kernel's CEC uAPI structs, constants and ioctl
+## numbers, for test benches that drive /dev/cecN directly.
+abi = []
 
 [dependencies]
 log = "0.4"

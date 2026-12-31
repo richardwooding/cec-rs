@@ -125,7 +125,7 @@ impl Adapter {
             match unsafe { ioctl(self.fd(), CEC_DQEVENT, &mut ev) } {
                 Ok(()) if ev.event == CEC_EVENT_STATE_CHANGE => {
                     let mut st = self.state();
-                    st.phys = PhysAddr(ev.state_change_phys_addr());
+                    st.phys = PhysAddr(ev.state_change().phys_addr);
                     return Ok(Some(Received::State(st)));
                 }
                 Ok(()) if ev.event == CEC_EVENT_LOST_MSGS => {

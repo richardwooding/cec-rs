@@ -46,6 +46,9 @@
 //! - `tokio`: `Device::<Adapter>::run_async`, which waits on the device with
 //!   tokio's `AsyncFd` instead of a thread, and [`EventSink`] for tokio's
 //!   mpsc senders.
+//! - `abi`: the [`abi`] module, the crate's mirror of the kernel's CEC uAPI
+//!   (structs, constants and ioctl request numbers), for test benches and
+//!   tools that drive `/dev/cecN` directly. Off by default.
 //!
 //! # Logging
 //!
@@ -67,6 +70,42 @@ mod linux;
 mod other;
 #[cfg(all(test, target_os = "linux"))]
 mod vivid_tests;
+
+/// A low-level mirror of the Linux CEC uAPI (`include/uapi/linux/cec.h`):
+/// the `#[repr(C)]` structs, the constants this crate uses (plus the TV
+/// ones a test bench needs) and the ioctl request numbers, as the crate's
+/// own [`Adapter`] uses them. Also `struct v4l2_control` and
+/// `VIDIOC_S_CTRL`, with which a test bench hotplugs the `vivid` driver's
+/// emulated HDMI link.
+///
+/// Requires the `abi` feature. It is for code that has to talk to
+/// `/dev/cecN` itself, such as a TV emulator in an integration test; a
+/// media player wants [`Device`] instead.
+///
+/// # Stability
+///
+/// The definitions follow the kernel ABI, not this crate's API: a field or
+/// constant may be added when the kernel adds one, and names are the
+/// kernel's (structs in Rust case: `struct cec_msg` is [`abi::CecMsg`]).
+/// The C payload union of `struct cec_event` is its `raw` member, decoded
+/// by [`abi::CecEvent::state_change`] and [`abi::CecEvent::lost_msgs`].
+///
+/// The structs are plain data and build on every platform; only issuing
+/// the ioctls (e.g. with `libc::ioctl(fd, req as _, &mut arg)`) is
+/// Linux-only. The request numbers are computed for the target's ioctl
+/// encoding (asm-generic, or the powerpc, mips and sparc variants).
+///
+/// ```
+/// use cec_playback::abi::{CecMsg, CEC_TRANSMIT};
+///
+/// let mut msg = CecMsg { len: 2, ..CecMsg::default() };
+/// msg.msg[..2].copy_from_slice(&[0x40, 0x04]); // <Image View On> to the TV
+/// # let _ = (msg, CEC_TRANSMIT);
+/// ```
+#[cfg(feature = "abi")]
+pub mod abi {
+    pub use crate::sys::*;
+}
 
 pub use device::{
     Device, Event, EventSink, FnSink, Options, Received, State, StopToken, Transport,

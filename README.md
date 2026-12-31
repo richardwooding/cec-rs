@@ -93,6 +93,27 @@ With the `tokio` feature, `Device::<Adapter>::run_async` waits on the
 device with tokio's `AsyncFd` instead of a thread; cancel it by dropping
 the future.
 
+`Key::ALL` lists every named key in code order, and `Key::name()` gives a
+key's name from the CEC specification (`None` for `Key::Other`), e.g. to
+build a key table for a UI or another language's bindings.
+`Device::state()` returns the current physical and logical address.
+
+## The kernel ABI (`abi` feature)
+
+The `abi` feature makes public the crate's mirror of the kernel's CEC uAPI
+as `cec_playback::abi`: the `#[repr(C)]` structs (`CecMsg`,
+`CecLogAddrs`, `CecEvent` and its payloads), the constants and the ioctl
+request numbers, plus `V4l2Control` and `VIDIOC_S_CTRL` for hotplugging
+vivid's emulated HDMI link. It is for test benches and tools that drive
+`/dev/cecN` themselves (such as a TV emulator); its stability follows the
+kernel ABI rather than this crate's API. The structs build everywhere;
+issuing the ioctls is up to you, and Linux-only.
+
+```toml
+[dev-dependencies]
+cec-playback = { version = "0.1.2", features = ["abi"] }
+```
+
 [`examples/remote.rs`](examples/remote.rs) prints the keys you press:
 
 ```sh
@@ -131,7 +152,7 @@ Use `armv7-unknown-linux-gnueabihf` for 32-bit Raspberry Pi OS.
 - Nothing else may hold the adapter in exclusive mode: stop `cec-client`,
   Kodi or other CEC software first.
 - Rust 1.74 or later (the `tokio` feature follows tokio's MSRV, currently
-  1.85).
+  1.85; the `abi` feature needs nothing newer).
 
 On other platforms `Adapter::open` returns `Error::Unsupported`. The message
 types and `Device` still build, so you can test your code with your own

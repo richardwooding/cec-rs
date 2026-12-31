@@ -7,7 +7,7 @@ break the API).
 
 ## [Unreleased]
 
-## [0.1.3]
+## [0.2.0]
 
 ### Added
 
@@ -30,7 +30,7 @@ break the API).
 
 ### Changed
 
-- `Options` has a new public field, `volume_target`; code that builds
+- **Breaking:** `Options` has a new public field, `volume_target`, so code that builds
   `Options` with every field named (no `..Options::default()`) must add it.
 
 ## [0.1.2]
@@ -70,8 +70,8 @@ break the API).
 First release: a Rust port of
 [github.com/richardwooding/cec](https://github.com/richardwooding/cec).
 
-[Unreleased]: https://github.com/richardwooding/cec-rs/compare/v0.1.3...HEAD
-[0.1.3]: https://github.com/richardwooding/cec-rs/compare/v0.1.2...v0.1.3
+[Unreleased]: https://github.com/richardwooding/cec-rs/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/richardwooding/cec-rs/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/richardwooding/cec-rs/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/richardwooding/cec-rs/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/richardwooding/cec-rs/releases/tag/v0.1.0

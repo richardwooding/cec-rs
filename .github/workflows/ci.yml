@@ -30,6 +30,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.74
-      # Default features only: the tokio feature follows tokio's MSRV (1.85).
-      # Cargo 1.74 can't read a v4 lockfile, so resolve afresh.
-      - run: rm -f Cargo.lock && cargo test
+      # Default features and abi: the tokio feature follows tokio's MSRV
+      # (1.85). Cargo 1.74 can't read a v4 lockfile, so resolve afresh.
+      - run: rm -f Cargo.lock && cargo test && cargo test --features abi

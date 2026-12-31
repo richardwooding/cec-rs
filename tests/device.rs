@@ -346,3 +346,11 @@ fn device_is_send_and_sync() {
     assert_send_sync::<Device<Arc<FakeTransport>>>();
     assert_send_sync::<Device<cec_playback::Adapter>>();
 }
+
+#[test]
+fn device_state_is_the_transports() {
+    let (d, ft, _ev) = new_test_device(Options::default());
+    assert_eq!(d.state(), CONNECTED);
+    *ft.state.lock().unwrap() = State::DISCONNECTED;
+    assert_eq!(d.state(), State::DISCONNECTED);
+}

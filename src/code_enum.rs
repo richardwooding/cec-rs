@@ -21,6 +21,9 @@ macro_rules! code_enum {
         }
 
         impl $name {
+            /// Every named variant, in code order (no `Other`).
+            pub const ALL: &'static [Self] = &[ $( Self::$variant, )* ];
+
             /// Maps a wire code to a variant (`Other` for unnamed codes).
             pub const fn from_code(code: u8) -> Self {
                 match code {

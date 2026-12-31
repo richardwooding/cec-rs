@@ -336,6 +336,12 @@ impl<T: Transport> Device<T> {
         &self.transport
     }
 
+    /// The current physical and logical address: the transport's
+    /// [`state`](Transport::state).
+    pub fn state(&self) -> State {
+        self.transport.state()
+    }
+
     /// The name the TV shows for this device: the one it answers
     /// `<Give OSD Name>` with, and with an [`Adapter`](crate::Adapter) the
     /// one the kernel answers with.

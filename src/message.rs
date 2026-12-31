@@ -15,6 +15,8 @@ impl LogicalAddr {
     pub const TV: LogicalAddr = LogicalAddr(0);
     /// The first playback device address.
     pub const PLAYBACK_1: LogicalAddr = LogicalAddr(4);
+    /// The audio system (an AV receiver or soundbar).
+    pub const AUDIO_SYSTEM: LogicalAddr = LogicalAddr(5);
     /// The address of a device that has not claimed one (as an initiator).
     pub const UNREGISTERED: LogicalAddr = LogicalAddr(15);
     /// The broadcast address (as a destination). Same value as
@@ -98,6 +100,12 @@ code_enum! {
         GiveOsdName = 0x46 => "GiveOSDName",
         /// `<Set OSD Name>`
         SetOsdName = 0x47 => "SetOSDName",
+        /// `<Set System Audio Mode>`
+        SetSystemAudioMode = 0x72 => "SetSystemAudioMode",
+        /// `<Give System Audio Mode Status>`
+        GiveSystemAudioModeStatus = 0x7d => "GiveSystemAudioModeStatus",
+        /// `<System Audio Mode Status>`
+        SystemAudioModeStatus = 0x7e => "SystemAudioModeStatus",
         /// `<Routing Change>`
         RoutingChange = 0x80 => "RoutingChange",
         /// `<Routing Information>`

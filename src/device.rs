@@ -179,6 +179,22 @@ impl<F: Fn(Event) + Send + Sync + 'static> EventSink for FnSink<F> {
     }
 }
 
+/// Where [`Device::volume_up`], [`Device::volume_down`] and
+/// [`Device::mute`] send their keys ([`Options::volume_target`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum VolumeTarget {
+    /// The audio system ([`LogicalAddr::AUDIO_SYSTEM`]) if the device has
+    /// seen one on the bus ([`Device::audio_system_present`]), otherwise
+    /// the TV. The default.
+    #[default]
+    Auto,
+    /// Always the TV ([`LogicalAddr::TV`]).
+    Tv,
+    /// Always the audio system ([`LogicalAddr::AUDIO_SYSTEM`]).
+    AudioSystem,
+}
+
 /// Configures a [`Device`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -199,6 +215,10 @@ pub struct Options {
     /// Power the TV on and switch it to our input when a sink is connected
     /// (One Touch Play).
     pub wake_tv: bool,
+    /// Where the volume methods send their keys. The default,
+    /// [`VolumeTarget::Auto`], picks the audio system when one has been
+    /// seen and the TV otherwise.
+    pub volume_target: VolumeTarget,
 }
 
 /// Cuts `name` to at most [`MAX_OSD_NAME_LEN`] bytes on a character boundary.
@@ -264,6 +284,7 @@ struct Inner {
     last_key: Option<Key>,
     key_held: bool,
     connected: bool,
+    audio_system: bool,
 }
 
 /// The playback-device side of the CEC protocol.
@@ -299,6 +320,7 @@ pub struct Device<T> {
     pub(crate) transport: T,
     osd_name: String,
     wake_tv: bool,
+    volume_target: VolumeTarget,
     sink: Box<dyn EventSink>,
     inner: Mutex<Inner>,
 }
@@ -309,6 +331,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Device<T> {
             .field("transport", &self.transport)
             .field("osd_name", &self.osd_name)
             .field("wake_tv", &self.wake_tv)
+            .field("volume_target", &self.volume_target)
             .finish_non_exhaustive()
     }
 }
@@ -326,6 +349,7 @@ impl<T: Transport> Device<T> {
             transport,
             osd_name,
             wake_tv: options.wake_tv,
+            volume_target: options.volume_target,
             sink: Box::new(sink),
             inner: Mutex::new(Inner::default()),
         }
@@ -389,14 +413,21 @@ impl<T: Transport> Device<T> {
 
     /// Processes an adapter state change: emits [`Event::Connected`] or
     /// [`Event::Disconnected`] on transitions, and wakes the TV on connect
-    /// if [`Options::wake_tv`] is set. Called by [`run`](Self::run);
-    /// public for custom event loops and tests.
+    /// if [`Options::wake_tv`] is set. On connect it also asks the audio
+    /// system for its status (`<Give System Audio Mode Status>` to logical
+    /// address 5), so that a reply marks it present; losing the physical
+    /// address forgets it (see [`audio_system_present`](Self::audio_system_present)).
+    /// Called by [`run`](Self::run); public for custom event loops and
+    /// tests.
     pub fn handle_state(&self, s: State) {
         let (was, now) = {
             let mut inner = self.lock();
             inner.state = s;
             let was = inner.connected;
             inner.connected = s.is_connected();
+            if s.phys == PhysAddr::INVALID {
+                inner.audio_system = false;
+            }
             (was, inner.connected)
         };
         log::info!("cec: adapter state: phys {} logical {}", s.phys, s.logical);
@@ -405,6 +436,12 @@ impl<T: Transport> Device<T> {
             if self.wake_tv {
                 self.one_touch_play();
             }
+            self.send(Message::new(
+                s.logical,
+                LogicalAddr::AUDIO_SYSTEM,
+                Opcode::GiveSystemAudioModeStatus,
+                &[],
+            ));
         } else if !now && was {
             self.emit(Event::Disconnected);
         }
@@ -449,9 +486,71 @@ impl<T: Transport> Device<T> {
         self.lock().active
     }
 
+    /// Presses and releases Volume Up on the [volume target](VolumeTarget).
+    ///
+    /// Sends `<User Control Pressed>` with [`Key::VolumeUp`], then
+    /// `<User Control Released>`. Like [`standby_tv`](Self::standby_tv),
+    /// it doesn't wait for or report the result: a failed transmission is
+    /// logged at `debug`.
+    pub fn volume_up(&self) {
+        self.press_volume_key(Key::VolumeUp);
+    }
+
+    /// Presses and releases Volume Down on the [volume target](VolumeTarget).
+    /// See [`volume_up`](Self::volume_up).
+    pub fn volume_down(&self) {
+        self.press_volume_key(Key::VolumeDown);
+    }
+
+    /// Presses and releases Mute on the [volume target](VolumeTarget). Mute
+    /// is a toggle, as on a remote: it mutes or unmutes. See
+    /// [`volume_up`](Self::volume_up).
+    pub fn mute(&self) {
+        self.press_volume_key(Key::Mute);
+    }
+
+    /// Whether the device has seen an audio system (logical address 5) on
+    /// the bus: any message from address 5, such as its reply to the
+    /// `<Give System Audio Mode Status>` the device sends on connect, or
+    /// a broadcast like `<Report Physical Address>` or
+    /// `<Set System Audio Mode>`. Cleared when the physical address is
+    /// lost (the HDMI link goes away). With [`VolumeTarget::Auto`] this
+    /// decides where the volume keys go.
+    pub fn audio_system_present(&self) -> bool {
+        self.lock().audio_system
+    }
+
+    fn press_volume_key(&self, key: Key) {
+        let (s, audio_system) = {
+            let inner = self.lock();
+            (inner.state, inner.audio_system)
+        };
+        let to = match self.volume_target {
+            VolumeTarget::Tv => LogicalAddr::TV,
+            VolumeTarget::AudioSystem => LogicalAddr::AUDIO_SYSTEM,
+            VolumeTarget::Auto if audio_system => LogicalAddr::AUDIO_SYSTEM,
+            VolumeTarget::Auto => LogicalAddr::TV,
+        };
+        self.send(Message::new(
+            s.logical,
+            to,
+            Opcode::UserControlPressed,
+            &[key.code()],
+        ));
+        self.send(Message::new(
+            s.logical,
+            to,
+            Opcode::UserControlReleased,
+            &[],
+        ));
+    }
+
     /// Processes one received message. Called by [`run`](Self::run);
     /// public for custom event loops and tests.
     pub fn handle(&self, m: &Message) {
+        if m.initiator == LogicalAddr::AUDIO_SYSTEM {
+            self.lock().audio_system = true;
+        }
         let Some(op) = m.opcode else { return };
         // Normalise a hand-built `Opcode::Other(0x82)` to its named variant.
         let op = Opcode::from_code(op.code());
@@ -587,9 +686,12 @@ impl<T: Transport> Device<T> {
             | Opcode::GivePhysicalAddr
             | Opcode::GiveDeviceVendorId
             | Opcode::GetCecVersion
-            | Opcode::GiveFeatures => {}
+            | Opcode::GiveFeatures
+            | Opcode::SystemAudioModeStatus => {}
 
-            Opcode::Other(_) => {
+            // A playback device takes no part in System Audio Control, so
+            // these are aborted, as they were before they had names.
+            Opcode::SetSystemAudioMode | Opcode::GiveSystemAudioModeStatus | Opcode::Other(_) => {
                 if !m.is_broadcast() && m.destination == me {
                     self.send(Message::new(
                         me,

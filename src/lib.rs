@@ -11,11 +11,14 @@
 //! - One Touch Play: wake the TV and switch it to this input;
 //! - standby: put the TV to sleep, and learn when the TV goes to standby;
 //! - active source: learn when the TV switches to or away from this input;
+//! - volume: send Volume Up, Volume Down and Mute to the audio system, or to
+//!   the TV when there is none ([`Device::volume_up`], [`VolumeTarget`]);
 //! - the OSD name the TV shows for the device, power status and menu status
 //!   queries.
 //!
-//! It is not a full libcec replacement: there is no recording, tuner or
-//! audio-system support, and no device discovery.
+//! It is not a full libcec replacement: there is no recording or tuner
+//! support and no device discovery, and audio-system support stops at the
+//! volume keys (no System Audio Control, no volume level).
 //!
 //! ```no_run
 //! use std::sync::mpsc;
@@ -108,7 +111,7 @@ pub mod abi {
 }
 
 pub use device::{
-    Device, Event, EventSink, FnSink, Options, Received, State, StopToken, Transport,
+    Device, Event, EventSink, FnSink, Options, Received, State, StopToken, Transport, VolumeTarget,
     MAX_OSD_NAME_LEN, POLL_INTERVAL,
 };
 pub use error::Error;

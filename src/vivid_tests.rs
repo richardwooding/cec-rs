@@ -161,6 +161,13 @@ struct Tv {
 
 impl Tv {
     fn open(env: &Env) -> Tv {
+        Tv::open_with(env, false)
+    }
+
+    /// Opens the TV adapter; with `audio_system`, it claims logical address
+    /// 5 as an audio system as well as 0, so that one emulator plays both
+    /// (vivid gives each adapter up to four addresses).
+    fn open_with(env: &Env, audio_system: bool) -> Tv {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -170,7 +177,7 @@ impl Tv {
         let mut mode = CEC_MODE_INITIATOR | CEC_MODE_FOLLOWER;
         // SAFETY: CEC_S_MODE takes a __u32.
         unsafe { ioctl(tv.fd(), CEC_S_MODE, &mut mode) }.expect("TV: set mode");
-        tv.claim();
+        tv.claim(audio_system);
         tv
     }
 
@@ -178,9 +185,10 @@ impl Tv {
         self.file.as_raw_fd()
     }
 
-    /// Claims logical address 0 as a TV, starting from scratch so that the
-    /// test doesn't depend on what an earlier run left configured.
-    fn claim(&self) {
+    /// Claims logical address 0 as a TV (and 5 as an audio system, with
+    /// `audio_system`), starting from scratch so that the test doesn't
+    /// depend on what an earlier run left configured.
+    fn claim(&self, audio_system: bool) {
         let mut none = CecLogAddrs::default();
         // SAFETY: CEC_ADAP_S_LOG_ADDRS reads and writes a struct cec_log_addrs.
         unsafe { ioctl(self.fd(), CEC_ADAP_S_LOG_ADDRS, &mut none) }.expect("TV: clear addrs");
@@ -195,9 +203,18 @@ impl Tv {
         la.primary_device_type[0] = CEC_OP_PRIM_DEVTYPE_TV;
         la.log_addr_type[0] = CEC_LOG_ADDR_TYPE_TV;
         la.all_device_types[0] = CEC_OP_ALL_DEVTYPE_TV;
+        if audio_system {
+            la.num_log_addrs = 2;
+            la.primary_device_type[1] = CEC_OP_PRIM_DEVTYPE_AUDIOSYSTEM;
+            la.log_addr_type[1] = CEC_LOG_ADDR_TYPE_AUDIOSYSTEM;
+            la.all_device_types[1] = CEC_OP_ALL_DEVTYPE_AUDIOSYSTEM;
+        }
         // SAFETY: as above. Blocking fd: returns when the claim is done.
         unsafe { ioctl(self.fd(), CEC_ADAP_S_LOG_ADDRS, &mut la) }.expect("TV: claim");
         assert_eq!(la.log_addr[0], 0, "TV did not get logical address 0");
+        if audio_system {
+            assert_eq!(la.log_addr[1], 5, "TV did not get logical address 5");
+        }
     }
 
     /// Sends a message and waits for the bus result. Returns whether the
@@ -212,7 +229,12 @@ impl Tv {
     }
 
     fn send(&self, op: Opcode, to: LogicalAddr, operands: &[u8]) {
-        let msg = Message::new(TV, to, op, operands);
+        self.send_from(TV, op, to, operands);
+    }
+
+    /// [`send`](Self::send) from another of the emulator's addresses.
+    fn send_from(&self, from: LogicalAddr, op: Opcode, to: LogicalAddr, operands: &[u8]) {
+        let msg = Message::new(from, to, op, operands);
         assert!(self.transmit(&msg), "TV: {msg} was not acked");
     }
 
@@ -638,6 +660,71 @@ fn vivid_one_touch_play_and_standby_tv() {
     let evs: Vec<Event> = p.events.try_iter().collect();
     assert!(evs.is_empty(), "standby_tv produced events: {evs:?}");
     assert!(p.device.is_active(), "standby_tv made us inactive");
+    p.finish().unwrap();
+}
+
+/// Expects the pressed/released pair a volume method sends.
+fn expect_volume_key(tv: &Tv, to: LogicalAddr, key: Key) {
+    let m = tv.expect(PLAYBACK, to, Opcode::UserControlPressed);
+    assert_eq!(m.operands, [key.code()], "{m}");
+    let m = tv.expect(PLAYBACK, to, Opcode::UserControlReleased);
+    assert_eq!(m.operands, [], "{m}");
+}
+
+#[test]
+fn vivid_volume_keys_to_tv() {
+    let Some((_bus, _env, tv, p)) = setup("vivid_volume_keys_to_tv") else {
+        return;
+    };
+    // Nothing answered the <Give System Audio Mode Status> sent on connect.
+    assert!(!p.device.audio_system_present());
+    p.device.volume_up();
+    expect_volume_key(&tv, TV, Key::VolumeUp);
+    p.device.volume_down();
+    expect_volume_key(&tv, TV, Key::VolumeDown);
+    p.device.mute();
+    expect_volume_key(&tv, TV, Key::Mute);
+    // The kernel echoes our own frames back; they must not become key
+    // events.
+    sync(&tv);
+    let evs: Vec<Event> = p.events.try_iter().collect();
+    assert!(evs.is_empty(), "volume keys produced events: {evs:?}");
+    p.finish().unwrap();
+}
+
+/// The TV adapter also claims logical address 5 as an audio system, which
+/// answers the device's `<Give System Audio Mode Status>`; volume keys
+/// then go to address 5.
+#[test]
+fn vivid_volume_keys_to_audio_system() {
+    let Some(env) = env("vivid_volume_keys_to_audio_system") else {
+        return;
+    };
+    let _bus = lock_bus();
+    if let Some(h) = &env.hotplug {
+        set_connected(h, h.connect);
+    }
+    let tv = Tv::open_with(&env, true);
+    let p = Player::start_with(&env, ADAPTER_OSD_NAME, Options::default());
+    let audio = LogicalAddr::AUDIO_SYSTEM;
+    tv.expect(PLAYBACK, audio, Opcode::GiveSystemAudioModeStatus);
+    tv.send_from(audio, Opcode::SystemAudioModeStatus, PLAYBACK, &[0x01]);
+    sync(&tv);
+    assert!(p.device.audio_system_present());
+
+    p.device.volume_up();
+    expect_volume_key(&tv, audio, Key::VolumeUp);
+    p.device.mute();
+    expect_volume_key(&tv, audio, Key::Mute);
+    p.finish().unwrap();
+
+    // The TV only: a new device doesn't see address 5.
+    tv.claim(false);
+    let p = Player::start_with(&env, ADAPTER_OSD_NAME, Options::default());
+    sync(&tv);
+    assert!(!p.device.audio_system_present());
+    p.device.volume_down();
+    expect_volume_key(&tv, TV, Key::VolumeDown);
     p.finish().unwrap();
 }
 

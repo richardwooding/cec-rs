@@ -38,13 +38,17 @@ player needs:
 - **Active source:** `Event::ActiveSource` / `Event::InactiveSource` when the
   TV switches to or away from your input; `is_active()` reports the current
   state.
+- **Volume:** `volume_up`, `volume_down` and `mute` press and release
+  the volume keys on the audio system, or on the TV when there is none
+  (see [Volume](#volume)).
 - **Connection:** `Event::Connected` / `Event::Disconnected` as the HDMI link
   comes and goes (the TV is turned off and on, the cable is replugged).
 - Answers the TV's queries: OSD name (the name the TV shows for your
   device), power status and menu status, and feature-aborts the rest.
 
-It isn't a full libcec replacement: no recording devices, tuners, audio
-systems or bus scanning.
+It isn't a full libcec replacement: no recording devices, tuners or bus
+scanning, and audio-system support is limited to the volume keys (no
+System Audio Control, no volume level or mute status).
 
 ## Example
 
@@ -97,6 +101,34 @@ the future.
 key's name from the CEC specification (`None` for `Key::Other`), e.g. to
 build a key table for a UI or another language's bindings.
 `Device::state()` returns the current physical and logical address.
+
+## Volume
+
+`volume_up()`, `volume_down()` and `mute()` each send `<User Control
+Pressed>` with the key (Volume Up, Volume Down or Mute), then `<User
+Control Released>`, as a remote would. Mute is a toggle. Like
+`standby_tv`, they don't wait for an answer; a failed transmission is
+logged at `debug`.
+
+Where the keys go follows the CEC specification: to the audio system
+(logical address 5, an AV receiver or soundbar) if one is on the bus,
+otherwise to the TV (address 0), which usually passes them on to an ARC
+soundbar itself. The device learns of an audio system from any message the
+audio system sends, and asks once each time it connects (`<Give System
+Audio Mode Status>` to address 5). `audio_system_present()` says whether
+it has seen one; losing the HDMI link forgets it. `Options::volume_target`
+overrides the choice: `VolumeTarget::Auto` (the default),
+`VolumeTarget::Tv` or `VolumeTarget::AudioSystem`.
+
+```rust
+let opts = Options { volume_target: VolumeTarget::Tv, ..Options::default() };
+// ...
+device.volume_up();
+```
+
+Caveat: this follows the CEC specification but hasn't been tried against
+a real TV or soundbar yet, and TVs and soundbars differ in what they
+accept. If the keys do nothing, try the other target.
 
 ## The kernel ABI (`abi` feature)
 
@@ -168,7 +200,9 @@ a CEC adapter, wired to each other. A small TV emulator (raw ioctls on the
 input's adapter, logical address 0, physical address 0.0.0.0) talks to a
 `Device` on the output's adapter (1.0.0.0) and checks the address claim,
 OSD name, power and menu status replies, remote keys, active source
-tracking, standby, One Touch Play, `<Feature Abort>`, hotplug, `StopToken`
+tracking, standby, One Touch Play, the volume keys (to the TV, and to an
+audio system the emulator claims as a second logical address),
+`<Feature Abort>`, hotplug, `StopToken`
 and, with `--features tokio`, `run_async`.
 
 The tests skip themselves unless these are set:

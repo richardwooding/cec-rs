@@ -7,6 +7,32 @@ break the API).
 
 ## [Unreleased]
 
+## [0.2.0]
+
+### Added
+
+- Volume: `Device::volume_up`, `Device::volume_down` and `Device::mute`
+  press and release the volume keys (`<User Control Pressed>` with
+  `Key::VolumeUp`, `Key::VolumeDown` or `Key::Mute`, then `<User Control
+  Released>`). They go to the audio system (logical address 5) if one has
+  been seen on the bus, otherwise to the TV. `Options::volume_target`
+  (`VolumeTarget::Auto`, the default, `Tv` or `AudioSystem`) overrides
+  that. Follows the CEC specification; not yet tried against a real TV or
+  soundbar.
+- `Device::audio_system_present`: whether a message from logical address 5
+  has been received since the HDMI link came up. On connect the device
+  sends `<Give System Audio Mode Status>` to address 5 to find out.
+- `LogicalAddr::AUDIO_SYSTEM`, and named `Opcode`s for `<Set System Audio
+  Mode>`, `<Give System Audio Mode Status>` and `<System Audio Mode
+  Status>`. The device still feature-aborts the first two when they are
+  addressed to it, as it did when they were `Opcode::Other`.
+- `abi`: the kernel's audio-system device type constants.
+
+### Changed
+
+- **Breaking:** `Options` has a new public field, `volume_target`, so code that builds
+  `Options` with every field named (no `..Options::default()`) must add it.
+
 ## [0.1.2]
 
 ### Added
@@ -44,7 +70,8 @@ break the API).
 First release: a Rust port of
 [github.com/richardwooding/cec](https://github.com/richardwooding/cec).
 
-[Unreleased]: https://github.com/richardwooding/cec-rs/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/richardwooding/cec-rs/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/richardwooding/cec-rs/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/richardwooding/cec-rs/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/richardwooding/cec-rs/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/richardwooding/cec-rs/releases/tag/v0.1.0

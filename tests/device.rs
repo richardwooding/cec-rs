@@ -264,9 +264,10 @@ fn wake_tv_on_connect() {
     assert_eq!(ft.take(), [], "sent while disconnected");
     d.handle_state(CONNECTED);
     let sent = ft.take();
-    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent.len(), 3, "{sent:?}");
     assert_eq!(sent[0].opcode, Some(Opcode::ImageViewOn));
     assert_eq!(sent[1].opcode, Some(Opcode::ActiveSource));
+    assert_eq!(sent[2].opcode, Some(Opcode::GiveSystemAudioModeStatus));
     assert_eq!(drain(&ev), [Event::Connected, Event::ActiveSource]);
 
     d.handle_state(State::DISCONNECTED);

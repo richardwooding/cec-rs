@@ -102,6 +102,37 @@ key's name from the CEC specification (`None` for `Key::Other`), e.g. to
 build a key table for a UI or another language's bindings.
 `Device::state()` returns the current physical and logical address.
 
+## Which HDMI port?
+
+A board can have more than one HDMI port, each with its own CEC device (a
+Raspberry Pi 4 has `/dev/cec0` and `/dev/cec1`). `read_phys_addr(path)`
+reads a device's physical address without claiming anything or sending on
+the bus; it is `PhysAddr::INVALID` (`f.f.f.f`) when no TV is connected to
+that port:
+
+```rust
+use cec_playback::{read_phys_addr, PhysAddr};
+
+for entry in std::fs::read_dir("/dev")? {
+    let path = entry?.path();
+    let is_cec = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("cec"));
+    if !is_cec {
+        continue;
+    }
+    if let Ok(pa) = read_phys_addr(&path) {
+        if pa != PhysAddr::INVALID {
+            println!("the TV is on {} at {pa}", path.display());
+        }
+    }
+}
+```
+
+An open failure is an `Error::Io` with context `"open"` (the errno is in
+the source, as with `Adapter::open`); on other platforms it returns
+`Error::Unsupported`. The Go library's `ReadPhysAddr`, which this mirrors,
+was checked on a Raspberry Pi 4 with the TV on the second port; this port
+is tested against vivid.
+
 ## Volume
 
 `volume_up()`, `volume_down()` and `mute()` each send `<User Control

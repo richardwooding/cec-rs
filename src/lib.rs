@@ -16,6 +16,9 @@
 //! - the OSD name the TV shows for the device, power status and menu status
 //!   queries.
 //!
+//! [`read_phys_addr`] tells which HDMI port the TV is on without claiming
+//! anything.
+//!
 //! It is not a full libcec replacement: there is no recording or tuner
 //! support and no device discovery, and audio-system support stops at the
 //! volume keys (no System Audio Control, no volume level).
@@ -40,8 +43,8 @@
 //! ```
 //!
 //! The protocol logic ([`Device`]) is OS-independent and talks to a
-//! [`Transport`]. On platforms other than Linux, [`Adapter::open`] returns
-//! [`Error::Unsupported`]; the message types and `Device` (with your own
+//! [`Transport`]. On platforms other than Linux, [`Adapter::open`] and
+//! [`read_phys_addr`] return [`Error::Unsupported`]; the message types and `Device` (with your own
 //! `Transport`) still work, e.g. in tests.
 //!
 //! # Features
@@ -123,3 +126,53 @@ pub use message::{
 };
 #[cfg(not(target_os = "linux"))]
 pub use other::Adapter;
+
+/// Reads the physical address of a CEC device node (e.g. `/dev/cec0`)
+/// without opening it as an [`Adapter`]: nothing is claimed, nothing is
+/// sent on the bus and the device's mode is left alone. It opens the node
+/// read-only, issues `CEC_ADAP_G_PHYS_ADDR` and closes it again.
+///
+/// The address is [`PhysAddr::INVALID`] (`f.f.f.f`) when no TV is
+/// connected to that HDMI port, so on a board with several ports (a
+/// Raspberry Pi 4 has `/dev/cec0` and `/dev/cec1`) it tells which one the
+/// TV is on:
+///
+/// ```no_run
+/// use cec_playback::{read_phys_addr, PhysAddr};
+///
+/// for entry in std::fs::read_dir("/dev")? {
+///     let path = entry?.path();
+///     let is_cec = path
+///         .file_name()
+///         .and_then(|n| n.to_str())
+///         .is_some_and(|n| n.starts_with("cec"));
+///     if !is_cec {
+///         continue;
+///     }
+///     if let Ok(pa) = read_phys_addr(&path) {
+///         if pa != PhysAddr::INVALID {
+///             println!("the TV is on {} at {pa}", path.display());
+///         }
+///     }
+/// }
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// - [`Error::Io`] with context `"open"` if the node can't be opened (the
+///   source carries the errno, e.g. `ENOENT` or `EACCES`), as with
+///   [`Adapter::open`];
+/// - [`Error::Io`] with context `"read physical address"` if the ioctl
+///   fails (e.g. the node isn't a CEC device);
+/// - [`Error::Unsupported`] on platforms other than Linux.
+pub fn read_phys_addr(path: impl AsRef<std::path::Path>) -> Result<PhysAddr, Error> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::read_phys_addr(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        other::read_phys_addr(path)
+    }
+}

@@ -1,6 +1,6 @@
 [package]
 name = "cec-playback"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.74"
 description = "A small HDMI-CEC playback device for Linux on the kernel CEC framework (/dev/cecN): no libcec"

@@ -742,6 +742,54 @@ fn vivid_feature_abort() {
     p.finish().unwrap();
 }
 
+/// The playback adapter's claimed logical addresses, as a bitmask.
+fn playback_log_addr_mask(env: &Env) -> u16 {
+    let f = File::open(&env.playback)
+        .unwrap_or_else(|e| panic!("open {}: {e}", env.playback.display()));
+    let mut la = CecLogAddrs::default();
+    // SAFETY: CEC_ADAP_G_LOG_ADDRS writes a struct cec_log_addrs.
+    unsafe { ioctl(f.as_raw_fd(), CEC_ADAP_G_LOG_ADDRS, &mut la) }.expect("playback: get addrs");
+    la.log_addr_mask
+}
+
+/// `read_phys_addr` reads each side's physical address without claiming
+/// anything: the playback adapter, unconfigured first, stays unconfigured.
+/// The unplugged case is in [`vivid_hotplug`], which waits for the link to
+/// settle after replugging.
+#[test]
+fn vivid_read_phys_addr() {
+    let Some(env) = env("vivid_read_phys_addr") else {
+        return;
+    };
+    let _bus = lock_bus();
+    if let Some(h) = &env.hotplug {
+        set_connected(h, h.connect);
+    }
+    let _tv = Tv::open(&env);
+    // Unconfigure the playback adapter, which an earlier test may have left
+    // with a claimed address.
+    {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&env.playback)
+            .unwrap_or_else(|e| panic!("open {}: {e}", env.playback.display()));
+        let mut none = CecLogAddrs::default();
+        // SAFETY: CEC_ADAP_S_LOG_ADDRS reads and writes a struct cec_log_addrs.
+        unsafe { ioctl(f.as_raw_fd(), CEC_ADAP_S_LOG_ADDRS, &mut none) }
+            .expect("playback: clear addrs");
+    }
+    assert_eq!(playback_log_addr_mask(&env), 0);
+
+    assert_eq!(crate::read_phys_addr(&env.tv).unwrap(), PhysAddr(0x0000));
+    assert_eq!(crate::read_phys_addr(&env.playback).unwrap(), OUR_PHYS);
+    assert_eq!(
+        playback_log_addr_mask(&env),
+        0,
+        "read_phys_addr claimed a logical address"
+    );
+}
+
 #[test]
 fn vivid_hotplug() {
     let Some((_bus, env, _tv, p)) = setup("vivid_hotplug") else {
@@ -755,6 +803,10 @@ fn vivid_hotplug() {
     set_connected(h, DISCONNECT_VALUE);
     next_event(&p.events, Event::Disconnected);
     assert_eq!(p.device.state().phys, PhysAddr::INVALID);
+    assert_eq!(
+        crate::read_phys_addr(&env.playback).unwrap(),
+        PhysAddr::INVALID
+    );
 
     drop(replug);
     next_event(&p.events, Event::Connected);
@@ -765,6 +817,7 @@ fn vivid_hotplug() {
             logical: PLAYBACK,
         }
     );
+    assert_eq!(crate::read_phys_addr(&env.playback).unwrap(), OUR_PHYS);
     p.finish().unwrap();
 }
 

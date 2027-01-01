@@ -7,6 +7,20 @@ break the API).
 
 ## [Unreleased]
 
+## [0.2.1]
+
+### Added
+
+- `read_phys_addr(path)`: a device node's physical address, read without
+  opening an `Adapter`. It opens the node read-only, issues
+  `CEC_ADAP_G_PHYS_ADDR` and closes it, so nothing is claimed, nothing is
+  sent and the mode isn't changed. It is `PhysAddr::INVALID` when no TV is
+  connected to that HDMI port, which tells which port of a board with
+  several (a Raspberry Pi 4 has two) the TV is on. Open failures are
+  `Error::Io` with context `"open"`, ioctl failures `Error::Io` with
+  context `"read physical address"`; on other platforms it returns
+  `Error::Unsupported`. A port of the Go library's `ReadPhysAddr`.
+
 ## [0.2.0]
 
 ### Added
@@ -70,7 +84,8 @@ break the API).
 First release: a Rust port of
 [github.com/richardwooding/cec](https://github.com/richardwooding/cec).
 
-[Unreleased]: https://github.com/richardwooding/cec-rs/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/richardwooding/cec-rs/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/richardwooding/cec-rs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/richardwooding/cec-rs/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/richardwooding/cec-rs/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/richardwooding/cec-rs/compare/v0.1.0...v0.1.1

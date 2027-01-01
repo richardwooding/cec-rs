@@ -2,7 +2,13 @@ use std::convert::Infallible;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::{Error, Message, Received, State, Transport};
+use crate::{Error, Message, PhysAddr, Received, State, Transport};
+
+/// Always fails with [`Error::Unsupported`] on non-Linux platforms.
+pub fn read_phys_addr(path: impl AsRef<Path>) -> Result<PhysAddr, Error> {
+    let _ = path;
+    Err(Error::Unsupported)
+}
 
 /// The Linux CEC adapter. Unavailable on this platform: [`Adapter::open`]
 /// always returns [`Error::Unsupported`], and no value of this type can

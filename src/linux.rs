@@ -22,6 +22,24 @@ unsafe fn ioctl<T>(fd: RawFd, req: u32, arg: *mut T) -> io::Result<()> {
     }
 }
 
+/// Reads a CEC device's physical address without opening it as an
+/// [`Adapter`]: nothing is claimed, nothing is sent on the bus and the
+/// device's mode is left alone. See the crate-level
+/// [`read_phys_addr`](crate::read_phys_addr) for the details.
+pub fn read_phys_addr(path: impl AsRef<Path>) -> Result<PhysAddr, Error> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| Error::io("open", e))?;
+    let mut phys: u16 = 0;
+    // SAFETY: CEC_ADAP_G_PHYS_ADDR writes a __u16. The file is closed when
+    // it is dropped, on both paths.
+    unsafe { ioctl(file.as_raw_fd(), CEC_ADAP_G_PHYS_ADDR, &mut phys) }
+        .map_err(|e| Error::io("read physical address", e))?;
+    Ok(PhysAddr(phys))
+}
+
 /// A Linux CEC adapter (`/dev/cecN`) configured as a playback device.
 ///
 /// The file descriptor is closed on drop.

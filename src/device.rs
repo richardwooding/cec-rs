@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::vendor::*;
 use crate::{
     AbortReason, Error, Key, LogicalAddr, MenuState, Message, Opcode, PhysAddr, PowerStatus,
 };
@@ -84,6 +85,23 @@ pub trait Transport: Send + Sync {
     fn osd_name(&self) -> Option<&str> {
         None
     }
+
+    /// Re-claims the logical address with the given vendor ID (an IEEE
+    /// OUI such as [`VENDOR_LG`](crate::VENDOR_LG)), which the adapter then
+    /// reports in `<Device Vendor ID>`. The address is dropped and claimed
+    /// again in the background; the resulting state changes arrive through
+    /// [`receive`](Transport::receive), and the [`Device`] doesn't report
+    /// them as a disconnect. Setting the vendor ID the adapter already has
+    /// should do nothing.
+    ///
+    /// [`Options::match_tv_vendor`] uses it. The default returns
+    /// [`Error::Unsupported`], and the device then logs a warning and
+    /// carries on with its own vendor ID. [`Adapter`](crate::Adapter)
+    /// implements it.
+    fn set_vendor_id(&self, vendor_id: u32) -> Result<(), Error> {
+        let _ = vendor_id;
+        Err(Error::Unsupported)
+    }
 }
 
 impl<T: Transport + ?Sized> Transport for Arc<T> {
@@ -98,6 +116,9 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
     }
     fn osd_name(&self) -> Option<&str> {
         (**self).osd_name()
+    }
+    fn set_vendor_id(&self, vendor_id: u32) -> Result<(), Error> {
+        (**self).set_vendor_id(vendor_id)
     }
 }
 
@@ -196,7 +217,22 @@ pub enum VolumeTarget {
 }
 
 /// Configures a [`Device`].
+///
+/// The struct is `#[non_exhaustive]`, so that new options are not
+/// breaking changes: start from [`Options::default()`] and set fields with
+/// the `with_*` methods.
+///
+/// ```
+/// use cec_playback::{Options, VolumeTarget};
+///
+/// let opts = Options::default()
+///     .with_wake_tv(true)
+///     .with_volume_target(VolumeTarget::Tv)
+///     .with_match_tv_vendor(true);
+/// assert!(opts.wake_tv && opts.match_tv_vendor);
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Options {
     /// The name the TV shows for this device, for transports that have no
     /// name of their own. At most [`MAX_OSD_NAME_LEN`] bytes; longer names
@@ -219,6 +255,45 @@ pub struct Options {
     /// [`VolumeTarget::Auto`], picks the audio system when one has been
     /// seen and the TV otherwise.
     pub volume_target: VolumeTarget,
+    /// Claim the TV's vendor ID once the TV reports it, for an LG,
+    /// Panasonic, Toshiba or Philips TV. Some of these only start their
+    /// vendor handshakes (LG SimpLink, Panasonic's extra remote buttons)
+    /// with a device of their own brand; libcec imitates them the same
+    /// way. The transport must implement [`Transport::set_vendor_id`], as
+    /// [`Adapter`](crate::Adapter) does: it drops and re-claims the
+    /// logical address, which the device does not report as a disconnect.
+    /// Off by default. See "TV brands" in the README.
+    pub match_tv_vendor: bool,
+}
+
+impl Options {
+    /// Sets [`osd_name`](Self::osd_name).
+    #[must_use]
+    pub fn with_osd_name(mut self, osd_name: impl Into<String>) -> Self {
+        self.osd_name = osd_name.into();
+        self
+    }
+
+    /// Sets [`wake_tv`](Self::wake_tv).
+    #[must_use]
+    pub fn with_wake_tv(mut self, wake_tv: bool) -> Self {
+        self.wake_tv = wake_tv;
+        self
+    }
+
+    /// Sets [`volume_target`](Self::volume_target).
+    #[must_use]
+    pub fn with_volume_target(mut self, volume_target: VolumeTarget) -> Self {
+        self.volume_target = volume_target;
+        self
+    }
+
+    /// Sets [`match_tv_vendor`](Self::match_tv_vendor).
+    #[must_use]
+    pub fn with_match_tv_vendor(mut self, match_tv_vendor: bool) -> Self {
+        self.match_tv_vendor = match_tv_vendor;
+        self
+    }
 }
 
 /// Cuts `name` to at most [`MAX_OSD_NAME_LEN`] bytes on a character boundary.
@@ -285,6 +360,13 @@ struct Inner {
     key_held: bool,
     connected: bool,
     audio_system: bool,
+    /// The TV's vendor ID: set from a `<Device Vendor ID>` from logical
+    /// address 0, cleared on disconnect.
+    tv_vendor: Option<u32>,
+    /// The vendor ID last claimed through `Transport::set_vendor_id`.
+    own_vendor: Option<u32>,
+    /// Set while that claim is under way (see `Options::match_tv_vendor`).
+    reclaiming: bool,
 }
 
 /// The playback-device side of the CEC protocol.
@@ -300,7 +382,7 @@ struct Inner {
 ///
 /// let adapter = Adapter::open("/dev/cec0", "Living room")?;
 /// let (tx, rx) = mpsc::sync_channel(32);
-/// let opts = Options { wake_tv: true, ..Options::default() };
+/// let opts = Options::default().with_wake_tv(true);
 /// let device = Arc::new(Device::new(adapter, opts, tx));
 /// let stop = StopToken::new();
 /// let runner = {
@@ -321,6 +403,7 @@ pub struct Device<T> {
     osd_name: String,
     wake_tv: bool,
     volume_target: VolumeTarget,
+    match_tv_vendor: bool,
     sink: Box<dyn EventSink>,
     inner: Mutex<Inner>,
 }
@@ -332,6 +415,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Device<T> {
             .field("osd_name", &self.osd_name)
             .field("wake_tv", &self.wake_tv)
             .field("volume_target", &self.volume_target)
+            .field("match_tv_vendor", &self.match_tv_vendor)
             .finish_non_exhaustive()
     }
 }
@@ -350,6 +434,7 @@ impl<T: Transport> Device<T> {
             osd_name,
             wake_tv: options.wake_tv,
             volume_target: options.volume_target,
+            match_tv_vendor: options.match_tv_vendor,
             sink: Box::new(sink),
             inner: Mutex::new(Inner::default()),
         }
@@ -417,18 +502,46 @@ impl<T: Transport> Device<T> {
     /// system for its status (`<Give System Audio Mode Status>` to logical
     /// address 5), so that a reply marks it present; losing the physical
     /// address forgets it (see [`audio_system_present`](Self::audio_system_present)).
+    /// It then asks the TV for its vendor ID (`<Give Device Vendor ID>` to
+    /// address 0; see [`tv_vendor_id`](Self::tv_vendor_id)), which a
+    /// disconnect forgets.
+    ///
+    /// While [`Options::match_tv_vendor`] is re-claiming the logical
+    /// address, state changes that keep the physical address are not
+    /// reported: no disconnect, no connect, no second One Touch Play.
+    ///
     /// Called by [`run`](Self::run); public for custom event loops and
     /// tests.
     pub fn handle_state(&self, s: State) {
         let (was, now) = {
             let mut inner = self.lock();
             inner.state = s;
+            let now = s.is_connected();
+            if inner.reclaiming && s.phys != PhysAddr::INVALID {
+                // set_vendor_id is re-claiming the logical address: the
+                // link is still up, so report nothing and keep what is
+                // known about the bus. The re-claim is over once an
+                // address is claimed again.
+                inner.reclaiming = !now;
+                drop(inner);
+                log::info!(
+                    "cec: adapter state: phys {} logical {} (reclaiming: {})",
+                    s.phys,
+                    s.logical,
+                    !now
+                );
+                return;
+            }
+            inner.reclaiming = false;
             let was = inner.connected;
-            inner.connected = s.is_connected();
+            inner.connected = now;
             if s.phys == PhysAddr::INVALID {
                 inner.audio_system = false;
             }
-            (was, inner.connected)
+            if !now {
+                inner.tv_vendor = None;
+            }
+            (was, now)
         };
         log::info!("cec: adapter state: phys {} logical {}", s.phys, s.logical);
         if now && !was {
@@ -440,6 +553,14 @@ impl<T: Transport> Device<T> {
                 s.logical,
                 LogicalAddr::AUDIO_SYSTEM,
                 Opcode::GiveSystemAudioModeStatus,
+                &[],
+            ));
+            // Ask the TV for its vendor ID, for the TV-brand quirks. Its
+            // <Device Vendor ID> reply is handled in `handle`.
+            self.send(Message::new(
+                s.logical,
+                LogicalAddr::TV,
+                Opcode::GiveDeviceVendorId,
                 &[],
             ));
         } else if !now && was {
@@ -559,41 +680,26 @@ impl<T: Transport> Device<T> {
         let ops = m.operands.as_slice();
 
         match op {
-            Opcode::UserControlPressed => {
+            // Samsung TVs (Anynet+) send some remote buttons, Return among
+            // them, as <Vendor Remote Button Down/Up> with a key code in
+            // place of <User Control Pressed/Released>; libcec reads them
+            // the same way.
+            Opcode::UserControlPressed | Opcode::VendorRemoteButtonDown => {
                 let Some(&code) = ops.first() else { return };
-                let key = Key::from_code(code);
-                let (prev, prev_held) = {
-                    let mut inner = self.lock();
-                    let prev = (inner.last_key, inner.key_held);
-                    inner.last_key = Some(key);
-                    inner.key_held = true;
-                    prev
-                };
-                if let (Some(prev), true) = (prev, prev_held) {
-                    if prev != key {
-                        // A different key without a release in between:
-                        // release the old one.
-                        self.emit(Event::Key {
-                            key: prev,
-                            pressed: false,
-                        });
-                    }
-                }
-                self.emit(Event::Key { key, pressed: true });
+                self.key_down(Key::from_code(code));
             }
 
-            Opcode::UserControlReleased => {
-                let (key, held) = {
-                    let mut inner = self.lock();
-                    let r = (inner.last_key, inner.key_held);
-                    inner.key_held = false;
-                    r
-                };
-                if let (Some(key), true) = (key, held) {
-                    self.emit(Event::Key {
-                        key,
-                        pressed: false,
-                    });
+            Opcode::UserControlReleased | Opcode::VendorRemoteButtonUp => self.key_up(),
+
+            Opcode::VendorCommandWithId => self.vendor_command_with_id(m, s),
+
+            Opcode::VendorCommand => self.vendor_command(m, s),
+
+            Opcode::DeviceVendorId => {
+                if let Some(v) = vendor_from(ops) {
+                    if m.initiator == LogicalAddr::TV {
+                        self.on_tv_vendor(v);
+                    }
                 }
             }
 
@@ -671,7 +777,6 @@ impl<T: Transport> Device<T> {
             | Opcode::Abort
             | Opcode::ReportPowerStatus
             | Opcode::ReportPhysicalAddr
-            | Opcode::DeviceVendorId
             | Opcode::CecVersion
             | Opcode::SetOsdName
             | Opcode::MenuStatus
@@ -679,10 +784,6 @@ impl<T: Transport> Device<T> {
             | Opcode::ImageViewOn
             | Opcode::TextViewOn
             | Opcode::ReportFeatures
-            | Opcode::VendorCommand
-            | Opcode::VendorCommandWithId
-            | Opcode::VendorRemoteButtonDown
-            | Opcode::VendorRemoteButtonUp
             | Opcode::GivePhysicalAddr
             | Opcode::GiveDeviceVendorId
             | Opcode::GetCecVersion
@@ -701,6 +802,212 @@ impl<T: Transport> Device<T> {
                     ));
                 }
             }
+        }
+    }
+
+    /// Reports a key press: from `<User Control Pressed>`, a Samsung
+    /// `<Vendor Remote Button Down>` or a Toshiba vendor command.
+    fn key_down(&self, key: Key) {
+        let (prev, repeat) = {
+            let mut inner = self.lock();
+            let prev = if inner.key_held { inner.last_key } else { None };
+            // A Philips TV repeats <User Control Pressed> with no release
+            // while a key is held, and some keys (Info) keep repeating
+            // after one press. Like libcec's PHCommandHandler, release and
+            // press again for the keys that may be held, and drop the
+            // repeat of any other.
+            let repeat = prev == Some(key) && inner.tv_vendor == Some(VENDOR_PHILIPS);
+            if repeat && !philips_repeatable(key) {
+                return;
+            }
+            inner.last_key = Some(key);
+            inner.key_held = true;
+            (prev, repeat)
+        };
+        if let Some(prev) = prev {
+            if prev != key || repeat {
+                // A different key (or a Philips repeat) without a release
+                // in between: release the old one.
+                self.emit(Event::Key {
+                    key: prev,
+                    pressed: false,
+                });
+            }
+        }
+        self.emit(Event::Key { key, pressed: true });
+    }
+
+    /// Reports the release of the key held, if any.
+    fn key_up(&self) {
+        let (key, held) = {
+            let mut inner = self.lock();
+            let r = (inner.last_key, inner.key_held);
+            inner.key_held = false;
+            r
+        };
+        if let (Some(key), true) = (key, held) {
+            self.emit(Event::Key {
+                key,
+                pressed: false,
+            });
+        }
+    }
+
+    /// The TV's vendor ID (an IEEE OUI: [`VENDOR_LG`](crate::VENDOR_LG),
+    /// [`VENDOR_SAMSUNG`](crate::VENDOR_SAMSUNG) and the other `VENDOR_`
+    /// constants, or another vendor's), once the TV has reported it with
+    /// `<Device Vendor ID>`; `None` until then. The device asks for it
+    /// each time it connects and forgets it on disconnect. It decides
+    /// which TV-brand quirks apply (see "TV brands" in the README).
+    pub fn tv_vendor_id(&self) -> Option<u32> {
+        self.lock().tv_vendor
+    }
+
+    /// Records the TV's vendor ID and, with [`Options::match_tv_vendor`],
+    /// re-claims the logical address with it.
+    fn on_tv_vendor(&self, v: u32) {
+        let do_match = {
+            let mut inner = self.lock();
+            inner.tv_vendor = Some(v);
+            self.match_tv_vendor && imitated_vendor(v) && inner.own_vendor != Some(v)
+        };
+        log::info!("cec: TV vendor: {}", vendor_name(v));
+        if !do_match {
+            return;
+        }
+        // The re-claim drops the logical address and claims it again; the
+        // state changes it causes are not reported as a disconnect.
+        self.lock().reclaiming = true;
+        match self.transport.set_vendor_id(v) {
+            Ok(()) => {
+                self.lock().own_vendor = Some(v);
+                log::info!("cec: claimed the TV's vendor ID: {}", vendor_name(v));
+            }
+            Err(e) => {
+                self.lock().reclaiming = false;
+                if matches!(e, Error::Unsupported) {
+                    log::warn!(
+                        "cec: Options::match_tv_vendor is set but the transport can't set \
+                         its vendor ID (Transport::set_vendor_id)"
+                    );
+                } else {
+                    log::warn!(
+                        "cec: could not claim the TV's vendor ID ({}): {e}",
+                        vendor_name(v)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Handles `<Vendor Command With ID>`.
+    fn vendor_command_with_id(&self, m: &Message, s: State) {
+        let Some(v) = vendor_from(&m.operands) else {
+            return;
+        };
+        if m.operands.len() < 4 {
+            return;
+        }
+        let ops = &m.operands[3..];
+        match v {
+            // The message names its vendor, so this needs no TV-vendor check.
+            VENDOR_TOSHIBA => match ops {
+                [TOSHIBA_KEY_PRESSED, TOSHIBA_TOP_MENU] => self.key_down(Key::TOP_MENU),
+                [TOSHIBA_KEY_PRESSED, TOSHIBA_DVD_MENU] => self.key_down(Key::DVD_MENU),
+                [TOSHIBA_KEY_RELEASED, ..] => self.key_up(),
+                _ => {}
+            },
+            VENDOR_PANASONIC => {
+                // The TV broadcasts 20 00 once it has powered up; libcec
+                // answers with the capabilities and a fresh <Active
+                // Source> if it is the active source, so the TV switches
+                // to it.
+                if m.initiator == LogicalAddr::TV
+                    && m.is_broadcast()
+                    && self.tv_vendor_id() == Some(VENDOR_PANASONIC)
+                    && ops.len() >= 2
+                    && ops[0] == PANASONIC_POWER_CHANGE
+                    && ops[1] == PANASONIC_POWERED_UP
+                {
+                    self.send(Message::new(
+                        s.logical,
+                        LogicalAddr::TV,
+                        Opcode::VendorCommand,
+                        &PANASONIC_CAPABILITIES,
+                    ));
+                    self.reannounce_if_active(s);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles `<Vendor Command>`, which carries no vendor ID: it is read
+    /// by the TV's vendor.
+    fn vendor_command(&self, m: &Message, s: State) {
+        if m.initiator != LogicalAddr::TV {
+            return;
+        }
+        let ops = m.operands.as_slice();
+        let Some(v) = self.tv_vendor_id() else { return };
+        if ops.is_empty() {
+            return;
+        }
+        let me = s.logical;
+        let direct = m.destination == me;
+        match v {
+            VENDOR_LG => match ops {
+                // The TV starts SimpLink when it powers on.
+                [LG_INIT] if direct => self.send(Message::new(
+                    me,
+                    LogicalAddr::TV,
+                    Opcode::VendorCommand,
+                    &[LG_ACK_INIT, LG_TYPE_HDD_RECORDER],
+                )),
+                [LG_CONNECT_REQUEST, _] if direct => self.send(Message::new(
+                    me,
+                    LogicalAddr::TV,
+                    Opcode::VendorCommand,
+                    &[LG_SET_DEVICE_MODE, LG_DEVICE_TYPE_RECORDER],
+                )),
+                [LG_POWER_ON, _] => {
+                    // The TV powers on the source it wants to show: become
+                    // it. libcec waits 3 s for the TV to switch inputs
+                    // first; this answers at once.
+                    self.set_active(true);
+                    self.announce_active_source(s);
+                }
+                [LG_REQUEST_RECONNECT | LG_REQUEST_POWER_STATUS] if direct => {
+                    self.send(Message::new(
+                        me,
+                        LogicalAddr::TV,
+                        Opcode::ReportPowerStatus,
+                        &[PowerStatus::On as u8],
+                    ))
+                }
+                _ => {}
+            },
+            // The TV asks for the capabilities with 10 01 <x>.
+            VENDOR_PANASONIC => match ops {
+                [0x10, 0x01, _] if direct => {
+                    self.send(Message::new(
+                        me,
+                        LogicalAddr::TV,
+                        Opcode::VendorCommand,
+                        &PANASONIC_CAPABILITIES,
+                    ));
+                    self.reannounce_if_active(s);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// Broadcasts `<Active Source>` if this device is it.
+    fn reannounce_if_active(&self, s: State) {
+        if self.is_active() {
+            self.announce_active_source(s);
         }
     }
 

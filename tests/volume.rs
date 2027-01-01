@@ -20,10 +20,7 @@ fn key_frames(to: LogicalAddr, key: Key) -> [Message; 2] {
 }
 
 fn with_target(target: VolumeTarget) -> Options {
-    Options {
-        volume_target: target,
-        ..Options::default()
-    }
+    Options::default().with_volume_target(target)
 }
 
 #[test]
@@ -94,14 +91,13 @@ fn asks_audio_system_on_connect() {
     d.handle_state(State::DISCONNECTED);
     assert_eq!(ft.take(), [], "sent while disconnected");
     d.handle_state(CONNECTED);
+    // The TV vendor query follows (see tests/vendor.rs).
     assert_eq!(
         ft.take(),
-        [Message::new(
-            ME,
-            AUDIO,
-            Opcode::GiveSystemAudioModeStatus,
-            &[]
-        )]
+        [
+            Message::new(ME, AUDIO, Opcode::GiveSystemAudioModeStatus, &[]),
+            Message::new(ME, TV, Opcode::GiveDeviceVendorId, &[]),
+        ]
     );
     // Not again while still connected.
     d.handle_state(CONNECTED);
@@ -109,14 +105,13 @@ fn asks_audio_system_on_connect() {
     // Again after reconnecting.
     d.handle_state(State::DISCONNECTED);
     d.handle_state(CONNECTED);
+    // The TV vendor query follows (see tests/vendor.rs).
     assert_eq!(
         ft.take(),
-        [Message::new(
-            ME,
-            AUDIO,
-            Opcode::GiveSystemAudioModeStatus,
-            &[]
-        )]
+        [
+            Message::new(ME, AUDIO, Opcode::GiveSystemAudioModeStatus, &[]),
+            Message::new(ME, TV, Opcode::GiveDeviceVendorId, &[]),
+        ]
     );
 }
 

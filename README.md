@@ -14,7 +14,7 @@ and Pulse-Eight USB adapters (`pulse8-cec`).
 
 ```toml
 [dependencies]
-cec-playback = "0.1"
+cec-playback = "0.3"
 ```
 
 A Rust port of the Go package
@@ -29,7 +29,9 @@ player needs:
 - **Remote keys:** the TV forwards its remote's buttons; you get a press and
   a release event for each, as a `Key` (`Key::Select`, `Key::Up`,
   `Key::RootMenu`, `Key::Back`, `Key::Play`…). Codes without a name arrive
-  as `Key::Other(code)`.
+  as `Key::Other(code)`. Samsung TVs send some buttons, Return among them,
+  as vendor remote buttons; those arrive as keys too, as do a few other
+  brands' quirks (see [TV brands](#tv-brands)).
 - **One Touch Play:** wake the TV and switch it to your input, on demand
   (`one_touch_play`) or automatically when the TV is connected
   (`Options::wake_tv`).
@@ -59,7 +61,7 @@ use cec_playback::{Adapter, Device, Event, Options, StopToken};
 fn main() -> Result<(), cec_playback::Error> {
     let adapter = Adapter::open("/dev/cec0", "Living room")?;
     let (tx, events) = mpsc::sync_channel(32);
-    let opts = Options { wake_tv: true, ..Options::default() };
+    let opts = Options::default().with_wake_tv(true);
     let device = Arc::new(Device::new(adapter, opts, tx));
 
     let stop = StopToken::new();
@@ -82,7 +84,10 @@ fn main() -> Result<(), cec_playback::Error> {
 The name passed to `Adapter::open` (at most 14 bytes, default `Linux`) is
 the name the TV shows: the kernel answers the TV's `<Give OSD Name>` with
 it, and the `Device` takes it from the adapter, so you give it once.
-`Options::osd_name` is for your own `Transport`s; if you set it to
+`Options` is `#[non_exhaustive]`: build it with `Options::default()` and
+the `with_*` setters (`with_osd_name`, `with_wake_tv`,
+`with_volume_target`, `with_match_tv_vendor`), so that new options don't
+break your code. `Options::osd_name` is for your own `Transport`s; if you set it to
 something else with an `Adapter`, the adapter's name still wins and
 `Device::new` logs a warning.
 
@@ -152,7 +157,7 @@ overrides the choice: `VolumeTarget::Auto` (the default),
 `VolumeTarget::Tv` or `VolumeTarget::AudioSystem`.
 
 ```rust
-let opts = Options { volume_target: VolumeTarget::Tv, ..Options::default() };
+let opts = Options::default().with_volume_target(VolumeTarget::Tv);
 // ...
 device.volume_up();
 ```
@@ -160,6 +165,45 @@ device.volume_up();
 Caveat: this follows the CEC specification but hasn't been tried against
 a real TV or soundbar yet, and TVs and soundbars differ in what they
 accept. If the keys do nothing, try the other target.
+
+## TV brands
+
+Some TVs send remote keys, or expect a handshake, in their own
+vendor-specific way. The `Device` asks the TV for its vendor ID each time
+it connects (`tv_vendor_id()` reports it, as `VENDOR_LG`, `VENDOR_SAMSUNG`
+and so on, or `None` until the TV answers) and handles these, following
+[libcec](https://github.com/Pulse-Eight/libcec)'s vendor handlers:
+
+| TV | What the `Device` does | Automatic? |
+| --- | --- | --- |
+| Samsung (Anynet+) | Reads `<Vendor Remote Button Down/Up>` as key presses and releases: Return arrives as `Key::Back`. | Yes |
+| Toshiba | Reads the Top Menu and DVD Menu buttons, which arrive as vendor commands, as `Key::TOP_MENU` and `Key::DVD_MENU` (libcec's names for `Key::MediaTopMenu` and `Key::MediaContextMenu`, which they equal and display as). | Yes |
+| Philips | The TV repeats a held key's press without a release, and some keys (Info) keep repeating after one press. For navigation, number, colour and Exit keys a repeat becomes a release and a new press; repeats of other keys are dropped. | Yes, when the TV reports Philips |
+| LG (SimpLink) | Answers the SimpLink handshake: init, connect and power-status requests. When the TV asks to power the device on, it becomes the active source. | When the TV reports LG; the TV may only start SimpLink with `match_tv_vendor` |
+| Panasonic | Answers the TV's request, and its power-up broadcast, with the capabilities that enable more buttons on its remote. | When the TV reports Panasonic; may need `match_tv_vendor` |
+
+`Options::match_tv_vendor` (off by default,
+`Options::default().with_match_tv_vendor(true)`) makes the device claim
+the TV's vendor ID for an LG, Panasonic, Toshiba or Philips TV, as libcec
+does: some of these only start their handshakes with a device of their
+own brand. The adapter drops and re-claims its logical address to do so
+(`Adapter::set_vendor_id`), which the `Device` doesn't report as a
+disconnect; vivid can hand out the next playback address (8 instead of 4)
+on that claim. A custom `Transport` needs to implement
+`Transport::set_vendor_id` for the option to work; the default returns
+`Error::Unsupported`, and the device logs a warning.
+
+Other TVs are unaffected: without the TV reporting that vendor, these
+vendor commands are ignored as before.
+
+Only Samsung has been tried with a real TV, and that was with the Go
+library this crate ports; this crate's quirks follow libcec's handlers
+and the Go library, and have been tested only against vivid, so reports
+are welcome. Compared with libcec this is simpler: an LG power-on claims
+the active source at once instead of after 3 s, the device always reports
+its power as on (libcec sometimes says standby or "turning on" to an LG),
+and libcec's timers and power-state tracking for these brands are left
+out.
 
 ## The kernel ABI (`abi` feature)
 
@@ -174,7 +218,7 @@ issuing the ioctls is up to you, and Linux-only.
 
 ```toml
 [dev-dependencies]
-cec-playback = { version = "0.1.2", features = ["abi"] }
+cec-playback = { version = "0.3", features = ["abi"] }
 ```
 
 [`examples/remote.rs`](examples/remote.rs) prints the keys you press:
@@ -232,8 +276,10 @@ input's adapter, logical address 0, physical address 0.0.0.0) talks to a
 `Device` on the output's adapter (1.0.0.0) and checks the address claim,
 OSD name, power and menu status replies, remote keys, active source
 tracking, standby, One Touch Play, the volume keys (to the TV, and to an
-audio system the emulator claims as a second logical address),
-`<Feature Abort>`, hotplug, `StopToken`
+audio system the emulator claims as a second logical address), the
+TV-brand quirks (with the emulator claiming a vendor ID, and
+`match_tv_vendor` re-claiming the playback address), `<Feature Abort>`,
+hotplug, `StopToken`
 and, with `--features tokio`, `run_async`.
 
 The tests skip themselves unless these are set:

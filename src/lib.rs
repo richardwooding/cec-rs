@@ -14,7 +14,11 @@
 //! - volume: send Volume Up, Volume Down and Mute to the audio system, or to
 //!   the TV when there is none ([`Device::volume_up`], [`VolumeTarget`]);
 //! - the OSD name the TV shows for the device, power status and menu status
-//!   queries.
+//!   queries;
+//! - TV brands: Samsung, Toshiba, Philips, LG and Panasonic remote-key and
+//!   handshake quirks, following libcec ([`Device::tv_vendor_id`],
+//!   [`Options::match_tv_vendor`]). Only Samsung has been tried on a real
+//!   TV (with the Go library); the others are tested against vivid.
 //!
 //! [`read_phys_addr`] tells which HDMI port the TV is on without claiming
 //! anything.
@@ -29,7 +33,7 @@
 //!
 //! let adapter = Adapter::open("/dev/cec0", "Living room")?;
 //! let (tx, rx) = mpsc::sync_channel(32);
-//! let opts = Options { wake_tv: true, ..Options::default() };
+//! let opts = Options::default().with_wake_tv(true);
 //! let device = Device::new(adapter, opts, tx);
 //! std::thread::spawn(move || device.run(&StopToken::new()));
 //! for ev in rx {
@@ -69,6 +73,7 @@ mod error;
 mod keys;
 mod message;
 mod sys;
+mod vendor;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -126,6 +131,7 @@ pub use message::{
 };
 #[cfg(not(target_os = "linux"))]
 pub use other::Adapter;
+pub use vendor::{VENDOR_LG, VENDOR_PANASONIC, VENDOR_PHILIPS, VENDOR_SAMSUNG, VENDOR_TOSHIBA};
 
 /// Reads the physical address of a CEC device node (e.g. `/dev/cec0`)
 /// without opening it as an [`Adapter`]: nothing is claimed, nothing is

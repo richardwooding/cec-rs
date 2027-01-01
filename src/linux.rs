@@ -3,6 +3,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::device::{truncate_osd_name, DEFAULT_OSD_NAME};
@@ -47,6 +48,8 @@ pub fn read_phys_addr(path: impl AsRef<Path>) -> Result<PhysAddr, Error> {
 pub struct Adapter {
     file: File,
     osd_name: String,
+    /// The vendor ID claimed with; held while re-claiming.
+    vendor_id: Mutex<u32>,
 }
 
 impl Adapter {
@@ -71,12 +74,57 @@ impl Adapter {
         let mut a = Adapter {
             file,
             osd_name: String::new(),
+            vendor_id: Mutex::new(CEC_VENDOR_ID_NONE),
         };
         let mut mode = CEC_MODE_INITIATOR | CEC_MODE_FOLLOWER;
         // SAFETY: CEC_S_MODE takes a __u32.
         unsafe { ioctl(a.fd(), CEC_S_MODE, &mut mode) }.map_err(|e| Error::io("set mode", e))?;
-        a.claim(osd_name)?;
+        a.osd_name = a.claim(osd_name, CEC_VENDOR_ID_NONE)?;
         Ok(a)
+    }
+
+    /// Re-claims the adapter's logical address with the given vendor ID
+    /// (an IEEE OUI such as [`VENDOR_LG`](crate::VENDOR_LG)), which the
+    /// kernel then broadcasts with `<Device Vendor ID>` and answers `<Give
+    /// Device Vendor ID>` with. It clears the logical addresses and claims
+    /// again with the same OSD name; the kernel claims in the background,
+    /// and state changes ([`Received::State`]) report the result. vivid,
+    /// at least, may hand out the next playback address (8 instead of 4).
+    /// Setting the vendor ID the adapter already has does nothing.
+    ///
+    /// A [`Device`](crate::Device) calls this (as
+    /// [`Transport::set_vendor_id`]) for
+    /// [`Options::match_tv_vendor`](crate::Options::match_tv_vendor).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] if an ioctl fails. The kernel refuses a new
+    /// configuration with `EBUSY` while it is still claiming the last one
+    /// (e.g. just after the cable is plugged in); that is retried for up
+    /// to a second.
+    pub fn set_vendor_id(&self, vendor_id: u32) -> Result<(), Error> {
+        let mut cur = self
+            .vendor_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *cur == vendor_id {
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match self.claim(&self.osd_name, vendor_id) {
+                Ok(_) => {
+                    *cur = vendor_id;
+                    return Ok(());
+                }
+                Err(Error::Io { source, .. })
+                    if source.raw_os_error() == Some(libc::EBUSY) && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// The OSD name the adapter claimed (after cutting and defaulting),
@@ -101,7 +149,10 @@ impl Adapter {
         unsafe { ioctl(self.fd(), CEC_ADAP_S_LOG_ADDRS, la) }
     }
 
-    fn claim(&mut self, osd_name: &str) -> Result<(), Error> {
+    /// Clears the logical addresses and asks the kernel for one playback
+    /// address with `osd_name` and `vendor_id`. Returns the OSD name used
+    /// (cut and defaulted).
+    fn claim(&self, osd_name: &str, vendor_id: u32) -> Result<String, Error> {
         let cur = self
             .get_log_addrs()
             .map_err(|e| Error::io("get log addrs", e))?;
@@ -113,7 +164,7 @@ impl Adapter {
             log_addr: [CEC_LOG_ADDR_INVALID; 4],
             cec_version: CEC_OP_CEC_VERSION_1_4,
             num_log_addrs: 1,
-            vendor_id: CEC_VENDOR_ID_NONE,
+            vendor_id,
             flags: CEC_LOG_ADDRS_FL_ALLOW_UNREG_FALLBACK,
             ..CecLogAddrs::default()
         };
@@ -130,8 +181,7 @@ impl Adapter {
         // and reports it with a state-change event.
         self.set_log_addrs(&mut la)
             .map_err(|e| Error::io("set log addrs", e))?;
-        self.osd_name = name.to_owned();
-        Ok(())
+        Ok(name.to_owned())
     }
 
     /// Handles one round of poll results. `Ok(None)` means nothing usable
@@ -255,6 +305,10 @@ impl Transport for Adapter {
 
     fn osd_name(&self) -> Option<&str> {
         Some(&self.osd_name)
+    }
+
+    fn set_vendor_id(&self, vendor_id: u32) -> Result<(), Error> {
+        Adapter::set_vendor_id(self, vendor_id)
     }
 }
 

@@ -29,6 +29,14 @@ impl Adapter {
     pub fn osd_name(&self) -> &str {
         match self.never {}
     }
+
+    /// Re-claims the logical address with another vendor ID. Unreachable
+    /// on this platform (no `Adapter` can exist); it would return
+    /// [`Error::Unsupported`].
+    pub fn set_vendor_id(&self, vendor_id: u32) -> Result<(), Error> {
+        let _ = vendor_id;
+        match self.never {}
+    }
 }
 
 impl Transport for Adapter {
@@ -42,6 +50,9 @@ impl Transport for Adapter {
         match self.never {}
     }
     fn osd_name(&self) -> Option<&str> {
+        match self.never {}
+    }
+    fn set_vendor_id(&self, _vendor_id: u32) -> Result<(), Error> {
         match self.never {}
     }
 }

@@ -89,6 +89,29 @@ fn key_press_release() {
     );
 }
 
+/// A Samsung TV sends Return as `<Vendor Remote Button Down>` 0x91 (seen
+/// on a 2020s Samsung 4K set, with the Go library), and sometimes no Up.
+#[test]
+fn samsung_vendor_remote_buttons() {
+    let (d, _, ev) = new_test_device(Options::default());
+    drain(&ev);
+    d.handle(&frame(&[0x04, 0x8a, 0x91]));
+    d.handle(&frame(&[0x04, 0x8b]));
+    d.handle(&frame(&[0x04, 0x8a, 0x91]));
+    d.handle(&frame(&[0x04, 0x44, 0x03])); // Left, no Up before it
+    let k = |key, pressed| Event::Key { key, pressed };
+    assert_eq!(
+        drain(&ev),
+        [
+            k(Key::Back, true),
+            k(Key::Back, false),
+            k(Key::Back, true),
+            k(Key::Back, false),
+            k(Key::Left, true),
+        ]
+    );
+}
+
 #[test]
 fn key_change_without_release_releases_previous() {
     let (d, _, ev) = new_test_device(Options::default());
@@ -124,10 +147,7 @@ fn release_without_press_is_ignored() {
 
 #[test]
 fn replies_to_queries() {
-    let (d, ft, _ev) = new_test_device(Options {
-        osd_name: "Living room".into(),
-        ..Options::default()
-    });
+    let (d, ft, _ev) = new_test_device(Options::default().with_osd_name("Living room"));
     ft.take();
     d.handle(&frame(&[0x04, 0x46])); // Give OSD Name
     d.handle(&frame(&[0x04, 0x8f])); // Give Device Power Status
@@ -146,18 +166,12 @@ fn replies_to_queries() {
 
 #[test]
 fn osd_name_defaults_and_truncation() {
-    let (d, ft, _ev) = new_test_device(Options {
-        osd_name: String::new(),
-        ..Options::default()
-    });
+    let (d, ft, _ev) = new_test_device(Options::default().with_osd_name(""));
     ft.take();
     d.handle(&frame(&[0x04, 0x46]));
     assert_eq!(ft.take()[0].operands, b"Linux");
 
-    let (d, ft, _ev) = new_test_device(Options {
-        osd_name: "A very long device name".into(),
-        ..Options::default()
-    });
+    let (d, ft, _ev) = new_test_device(Options::default().with_osd_name("A very long device name"));
     ft.take();
     d.handle(&frame(&[0x04, 0x46]));
     assert_eq!(ft.take()[0].operands, b"A very long de");
@@ -252,22 +266,17 @@ fn unknown_directed_opcode_is_aborted() {
 fn wake_tv_on_connect() {
     let ft = FakeTransport::with_state(State::DISCONNECTED);
     let (tx, ev) = mpsc::sync_channel(8);
-    let d = Device::new(
-        ft.clone(),
-        Options {
-            wake_tv: true,
-            ..Options::default()
-        },
-        tx,
-    );
+    let d = Device::new(ft.clone(), Options::default().with_wake_tv(true), tx);
     d.handle_state(State::DISCONNECTED);
     assert_eq!(ft.take(), [], "sent while disconnected");
     d.handle_state(CONNECTED);
     let sent = ft.take();
-    assert_eq!(sent.len(), 3, "{sent:?}");
+    // One Touch Play, then the audio system and TV vendor queries.
+    assert_eq!(sent.len(), 4, "{sent:?}");
     assert_eq!(sent[0].opcode, Some(Opcode::ImageViewOn));
     assert_eq!(sent[1].opcode, Some(Opcode::ActiveSource));
     assert_eq!(sent[2].opcode, Some(Opcode::GiveSystemAudioModeStatus));
+    assert_eq!(sent[3].opcode, Some(Opcode::GiveDeviceVendorId));
     assert_eq!(drain(&ev), [Event::Connected, Event::ActiveSource]);
 
     d.handle_state(State::DISCONNECTED);

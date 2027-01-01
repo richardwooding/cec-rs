@@ -42,14 +42,7 @@ fn main() -> ExitCode {
 
     let (tx, events) = mpsc::sync_channel(32);
     // The device takes its OSD name from the adapter.
-    let device = Device::new(
-        adapter,
-        Options {
-            wake_tv: wake,
-            ..Options::default()
-        },
-        tx,
-    );
+    let device = Device::new(adapter, Options::default().with_wake_tv(wake), tx);
     // The device (and with it the event sender) moves to the thread, so the
     // loop below ends when `run` returns. Ctrl-C ends the process; the
     // kernel closes the device.

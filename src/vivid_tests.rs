@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use crate::sys::*;
 use crate::{
     Adapter, Device, Error, Event, Key, LogicalAddr, Message, Opcode, Options, PhysAddr, State,
-    StopToken, POLL_INTERVAL,
+    StopToken, POLL_INTERVAL, VENDOR_LG, VENDOR_PANASONIC, VENDOR_SAMSUNG, VENDOR_TOSHIBA,
 };
 
 /// Serialises the tests: they all use the same two adapters.
@@ -157,6 +157,20 @@ unsafe fn ioctl<T>(fd: RawFd, req: u32, arg: *mut T) -> io::Result<()> {
 /// is claimed and `CEC_TRANSMIT` once the frame was acked (or not).
 struct Tv {
     file: File,
+    /// The vendor ID the TV claimed with. If not `CEC_VENDOR_ID_NONE`, the
+    /// TV claims its address again without one when dropped, so later tests
+    /// find a plain TV.
+    vendor_id: u32,
+}
+
+impl Drop for Tv {
+    fn drop(&mut self) {
+        if self.vendor_id != CEC_VENDOR_ID_NONE {
+            if let Err(e) = self.try_claim(false, CEC_VENDOR_ID_NONE) {
+                eprintln!("TV: could not restore vendor none: {e}");
+            }
+        }
+    }
 }
 
 impl Tv {
@@ -164,20 +178,38 @@ impl Tv {
         Tv::open_with(env, false)
     }
 
+    /// [`open`](Self::open), but the TV claims its address with the given
+    /// vendor ID: the kernel broadcasts it with `<Device Vendor ID>` and
+    /// answers `<Give Device Vendor ID>` with it.
+    fn open_vendor(env: &Env, vendor_id: u32) -> Tv {
+        let mut tv = Tv::open_file(env);
+        tv.vendor_id = vendor_id;
+        tv.claim_vendor(false, vendor_id);
+        tv
+    }
+
     /// Opens the TV adapter; with `audio_system`, it claims logical address
     /// 5 as an audio system as well as 0, so that one emulator plays both
     /// (vivid gives each adapter up to four addresses).
     fn open_with(env: &Env, audio_system: bool) -> Tv {
+        let tv = Tv::open_file(env);
+        tv.claim(audio_system);
+        tv
+    }
+
+    fn open_file(env: &Env) -> Tv {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&env.tv)
             .unwrap_or_else(|e| panic!("open {}: {e}", env.tv.display()));
-        let tv = Tv { file };
+        let tv = Tv {
+            file,
+            vendor_id: CEC_VENDOR_ID_NONE,
+        };
         let mut mode = CEC_MODE_INITIATOR | CEC_MODE_FOLLOWER;
         // SAFETY: CEC_S_MODE takes a __u32.
         unsafe { ioctl(tv.fd(), CEC_S_MODE, &mut mode) }.expect("TV: set mode");
-        tv.claim(audio_system);
         tv
     }
 
@@ -189,14 +221,25 @@ impl Tv {
     /// `audio_system`), starting from scratch so that the test doesn't
     /// depend on what an earlier run left configured.
     fn claim(&self, audio_system: bool) {
+        self.claim_vendor(audio_system, CEC_VENDOR_ID_NONE);
+    }
+
+    /// [`claim`](Self::claim) with a vendor ID.
+    fn claim_vendor(&self, audio_system: bool, vendor_id: u32) {
+        self.try_claim(audio_system, vendor_id)
+            .unwrap_or_else(|e| panic!("TV: {e}"));
+    }
+
+    fn try_claim(&self, audio_system: bool, vendor_id: u32) -> Result<(), String> {
         let mut none = CecLogAddrs::default();
         // SAFETY: CEC_ADAP_S_LOG_ADDRS reads and writes a struct cec_log_addrs.
-        unsafe { ioctl(self.fd(), CEC_ADAP_S_LOG_ADDRS, &mut none) }.expect("TV: clear addrs");
+        unsafe { ioctl(self.fd(), CEC_ADAP_S_LOG_ADDRS, &mut none) }
+            .map_err(|e| format!("clear addrs: {e}"))?;
         let mut la = CecLogAddrs {
             log_addr: [CEC_LOG_ADDR_INVALID; 4],
             cec_version: CEC_OP_CEC_VERSION_1_4,
             num_log_addrs: 1,
-            vendor_id: CEC_VENDOR_ID_NONE,
+            vendor_id,
             ..CecLogAddrs::default()
         };
         la.osd_name[..2].copy_from_slice(b"TV");
@@ -210,11 +253,15 @@ impl Tv {
             la.all_device_types[1] = CEC_OP_ALL_DEVTYPE_AUDIOSYSTEM;
         }
         // SAFETY: as above. Blocking fd: returns when the claim is done.
-        unsafe { ioctl(self.fd(), CEC_ADAP_S_LOG_ADDRS, &mut la) }.expect("TV: claim");
-        assert_eq!(la.log_addr[0], 0, "TV did not get logical address 0");
-        if audio_system {
-            assert_eq!(la.log_addr[1], 5, "TV did not get logical address 5");
+        unsafe { ioctl(self.fd(), CEC_ADAP_S_LOG_ADDRS, &mut la) }
+            .map_err(|e| format!("claim: {e}"))?;
+        if la.log_addr[0] != 0 {
+            return Err(format!("got logical address {}, want 0", la.log_addr[0]));
         }
+        if audio_system && la.log_addr[1] != 5 {
+            return Err(format!("got logical address {}, want 5", la.log_addr[1]));
+        }
+        Ok(())
     }
 
     /// Sends a message and waits for the bus result. Returns whether the
@@ -286,6 +333,19 @@ impl Tv {
             skipped.push(m.to_string());
         }
         panic!("TV: no {op:?} {from}->{to} within {TIMEOUT:?}; saw {skipped:?}");
+    }
+
+    /// Waits for a message matching `pred`, skipping anything else.
+    fn expect_where(&self, what: &str, mut pred: impl FnMut(&Message) -> bool) -> Message {
+        let deadline = Instant::now() + TIMEOUT;
+        let mut skipped = Vec::new();
+        while let Some(m) = self.recv(deadline) {
+            if pred(&m) {
+                return m;
+            }
+            skipped.push(m.to_string());
+        }
+        panic!("TV: no {what} within {TIMEOUT:?}; saw {skipped:?}");
     }
 
     /// Discards whatever has arrived so far.
@@ -517,10 +577,7 @@ fn vivid_osd_name_from_adapter() {
 #[test]
 fn vivid_osd_name_mismatch() {
     take_warnings();
-    let opts = Options {
-        osd_name: OPTIONS_OSD_NAME.into(),
-        ..Options::default()
-    };
+    let opts = Options::default().with_osd_name(OPTIONS_OSD_NAME);
     // Device::new runs on this thread, so its warning lands in this
     // thread's capture.
     let Some((_bus, _env, tv, p)) = setup_with("vivid_osd_name_mismatch", ADAPTER_OSD_NAME, opts)
@@ -867,6 +924,351 @@ fn vivid_stop_token() {
         took < POLL_INTERVAL + Duration::from_millis(250),
         "run took {took:?} to stop"
     );
+}
+
+// TV brands: the vendor quirks, ported from the Go library's
+// vivid_vendor_linux_test.go. The TV emulator claims its address with a
+// vendor ID, so the kernel on the TV's adapter answers the device's
+// `<Give Device Vendor ID>` with it.
+
+/// How long [`RestorePlayback`] keeps trying.
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// [`setup`] with a TV that claims `vendor_id`.
+fn setup_vendor(
+    test: &str,
+    vendor_id: u32,
+    opts: Options,
+) -> Option<(MutexGuard<'static, ()>, Env, Tv, Player)> {
+    let env = env(test)?;
+    let guard = lock_bus();
+    if let Some(h) = &env.hotplug {
+        set_connected(h, h.connect);
+    }
+    let tv = Tv::open_vendor(&env, vendor_id);
+    let player = Player::start_with(&env, ADAPTER_OSD_NAME, opts);
+    Some((guard, env, tv, player))
+}
+
+/// Waits until the device has learned the TV's vendor ID.
+fn wait_tv_vendor(p: &Player, want: u32) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(v) = p.device.tv_vendor_id() {
+            assert_eq!(v, want, "tv_vendor_id() = {v:#x}, want {want:#x}");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "TV vendor not known within {TIMEOUT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// [`sync`] with the device at logical address `at`.
+fn sync_at(tv: &Tv, at: LogicalAddr) {
+    tv.drain();
+    tv.send(Opcode::GiveDevicePowerStatus, at, &[]);
+    tv.expect(at, TV, Opcode::ReportPowerStatus);
+}
+
+/// The playback adapter's configuration, through a second file handle.
+fn playback_log_addrs_now(env: &Env) -> CecLogAddrs {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&env.playback)
+        .unwrap_or_else(|e| panic!("open {}: {e}", env.playback.display()));
+    let mut la = CecLogAddrs::default();
+    // SAFETY: CEC_ADAP_G_LOG_ADDRS writes a struct cec_log_addrs.
+    unsafe { ioctl(f.as_raw_fd(), CEC_ADAP_G_LOG_ADDRS, &mut la) }.expect("playback: get addrs");
+    la
+}
+
+/// When dropped, leaves the playback adapter claimed as logical address 4
+/// with no vendor ID, the configuration `Adapter::open` asks for. Claiming
+/// right after an address was dropped can find vivid still answering polls
+/// for it, so the claim falls back to the next playback address (8): claim
+/// again until it lands on 4. The kernel refuses with `EBUSY` while it is
+/// still claiming; that is retried too. The fd is blocking, so
+/// `CEC_ADAP_S_LOG_ADDRS` waits for each claim. (Go's `restorePlayback`.)
+struct RestorePlayback(PathBuf);
+
+impl RestorePlayback {
+    fn restore(&self) -> Result<(), String> {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.0)
+            .map_err(|e| format!("open {}: {e}", self.0.display()))?;
+        let fd = f.as_raw_fd();
+        let deadline = Instant::now() + RESTORE_TIMEOUT;
+        loop {
+            let mut cur = CecLogAddrs::default();
+            // SAFETY: CEC_ADAP_G_LOG_ADDRS writes a struct cec_log_addrs.
+            unsafe { ioctl(fd, CEC_ADAP_G_LOG_ADDRS, &mut cur) }
+                .map_err(|e| format!("get log addrs: {e}"))?;
+            if cur.num_log_addrs == 1
+                && cur.log_addr[0] == PLAYBACK.get()
+                && cur.vendor_id == CEC_VENDOR_ID_NONE
+            {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "could not restore logical address 4 with no vendor ID (have {}, vendor {:#x})",
+                    cur.log_addr[0], cur.vendor_id
+                ));
+            }
+            let mut none = CecLogAddrs::default();
+            let mut la = CecLogAddrs {
+                log_addr: [CEC_LOG_ADDR_INVALID; 4],
+                cec_version: CEC_OP_CEC_VERSION_1_4,
+                num_log_addrs: 1,
+                vendor_id: CEC_VENDOR_ID_NONE,
+                flags: CEC_LOG_ADDRS_FL_ALLOW_UNREG_FALLBACK,
+                ..CecLogAddrs::default()
+            };
+            la.osd_name[..ADAPTER_OSD_NAME.len()].copy_from_slice(ADAPTER_OSD_NAME.as_bytes());
+            la.primary_device_type[0] = CEC_OP_PRIM_DEVTYPE_PLAYBACK;
+            la.log_addr_type[0] = CEC_LOG_ADDR_TYPE_PLAYBACK;
+            la.all_device_types[0] = CEC_OP_ALL_DEVTYPE_PLAYBACK;
+            // SAFETY: CEC_ADAP_S_LOG_ADDRS reads and writes a struct cec_log_addrs.
+            let r = unsafe { ioctl(fd, CEC_ADAP_S_LOG_ADDRS, &mut none) }
+                .and_then(|()| unsafe { ioctl(fd, CEC_ADAP_S_LOG_ADDRS, &mut la) });
+            match r {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {}
+                Err(e) => return Err(format!("set log addrs: {e}")),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for RestorePlayback {
+    fn drop(&mut self) {
+        if let Err(e) = self.restore() {
+            if std::thread::panicking() {
+                eprintln!("playback: {e}");
+            } else {
+                panic!("playback: {e}");
+            }
+        }
+    }
+}
+
+/// The device asks for the TV's vendor on connect and learns it.
+#[test]
+fn vivid_tv_vendor_id() {
+    let Some((_bus, _env, tv, p)) =
+        setup_vendor("vivid_tv_vendor_id", VENDOR_LG, Options::default())
+    else {
+        return;
+    };
+    wait_tv_vendor(&p, VENDOR_LG);
+    sync(&tv);
+    p.finish().unwrap();
+}
+
+/// With no vendor ID the TV's kernel feature-aborts the query, and the
+/// vendor stays unknown.
+#[test]
+fn vivid_tv_vendor_none() {
+    let Some((_bus, _env, tv, p)) = setup("vivid_tv_vendor_none") else {
+        return;
+    };
+    // The query and the TV kernel's Feature Abort are both done by the
+    // time a second round trip completes.
+    sync(&tv);
+    sync(&tv);
+    assert_eq!(p.device.tv_vendor_id(), None);
+    p.finish().unwrap();
+}
+
+#[test]
+fn vivid_toshiba_keys() {
+    let Some((_bus, _env, tv, p)) =
+        setup_vendor("vivid_toshiba_keys", VENDOR_TOSHIBA, Options::default())
+    else {
+        return;
+    };
+    for (code, key) in [(0x10, Key::TOP_MENU), (0x11, Key::DVD_MENU)] {
+        tv.send(
+            Opcode::VendorCommandWithId,
+            PLAYBACK,
+            &[0x00, 0x00, 0x39, 0x44, code],
+        );
+        expect_event(&p.events, Event::Key { key, pressed: true });
+        tv.send(
+            Opcode::VendorCommandWithId,
+            PLAYBACK,
+            &[0x00, 0x00, 0x39, 0x45],
+        );
+        expect_event(
+            &p.events,
+            Event::Key {
+                key,
+                pressed: false,
+            },
+        );
+    }
+    p.finish().unwrap();
+}
+
+#[test]
+fn vivid_lg_simplink() {
+    let Some((_bus, _env, tv, p)) =
+        setup_vendor("vivid_lg_simplink", VENDOR_LG, Options::default())
+    else {
+        return;
+    };
+    wait_tv_vendor(&p, VENDOR_LG);
+
+    tv.send(Opcode::VendorCommand, PLAYBACK, &[0x01]);
+    let m = tv.expect(PLAYBACK, TV, Opcode::VendorCommand);
+    assert_eq!(m.operands, [0x02, 0x05], "SimpLink init ack");
+
+    tv.send(Opcode::VendorCommand, PLAYBACK, &[0x04, 0x01]);
+    let m = tv.expect(PLAYBACK, TV, Opcode::VendorCommand);
+    assert_eq!(m.operands, [0x05, 0x01], "SimpLink device mode");
+
+    tv.send(Opcode::VendorCommand, PLAYBACK, &[0x03, 0x00]);
+    let m = tv.expect(PLAYBACK, LogicalAddr::BROADCAST, Opcode::ActiveSource);
+    assert_eq!(
+        m.operands,
+        OUR_PHYS.to_operands(),
+        "Active Source after power on"
+    );
+    expect_event(&p.events, Event::ActiveSource);
+    p.finish().unwrap();
+}
+
+#[test]
+fn vivid_panasonic_capabilities() {
+    let Some((_bus, _env, tv, p)) = setup_vendor(
+        "vivid_panasonic_capabilities",
+        VENDOR_PANASONIC,
+        Options::default(),
+    ) else {
+        return;
+    };
+    wait_tv_vendor(&p, VENDOR_PANASONIC);
+    let caps = [
+        0x10, 0x02, 0xff, 0xff, 0x00, 0x05, 0x05, 0x45, 0x55, 0x5c, 0x58, 0x32,
+    ];
+
+    tv.send(Opcode::VendorCommand, PLAYBACK, &[0x10, 0x01, 0x05]);
+    let m = tv.expect(PLAYBACK, TV, Opcode::VendorCommand);
+    assert_eq!(m.operands, caps, "Panasonic capabilities");
+
+    tv.send(
+        Opcode::VendorCommandWithId,
+        LogicalAddr::BROADCAST,
+        &[0x00, 0x80, 0x45, 0x20, 0x00],
+    );
+    let m = tv.expect(PLAYBACK, TV, Opcode::VendorCommand);
+    assert_eq!(m.operands, caps, "Panasonic capabilities after power-up");
+    p.finish().unwrap();
+}
+
+/// With a TV of another brand the same vendor commands get no answer.
+#[test]
+fn vivid_vendor_commands_ignored_for_other_tvs() {
+    let Some((_bus, _env, tv, p)) = setup_vendor(
+        "vivid_vendor_commands_ignored_for_other_tvs",
+        VENDOR_SAMSUNG,
+        Options::default(),
+    ) else {
+        return;
+    };
+    wait_tv_vendor(&p, VENDOR_SAMSUNG);
+    tv.drain();
+    tv.send(Opcode::VendorCommand, PLAYBACK, &[0x01]);
+    tv.send(Opcode::VendorCommand, PLAYBACK, &[0x10, 0x01, 0x05]);
+    tv.send(Opcode::GiveDevicePowerStatus, PLAYBACK, &[]);
+    tv.expect_where("<Report Power Status> (sync)", |m| {
+        if m.initiator == PLAYBACK
+            && matches!(
+                m.opcode,
+                Some(Opcode::VendorCommand) | Some(Opcode::FeatureAbort)
+            )
+        {
+            panic!("answered a vendor command for a Samsung TV: {m}");
+        }
+        m.initiator == PLAYBACK && m.opcode == Some(Opcode::ReportPowerStatus)
+    });
+    p.finish().unwrap();
+}
+
+/// `match_tv_vendor`: the playback adapter re-claims its address with the
+/// TV's vendor ID, which the kernel then broadcasts, without the device
+/// reporting a disconnect.
+#[test]
+fn vivid_match_tv_vendor() {
+    let Some(env) = env("vivid_match_tv_vendor") else {
+        return;
+    };
+    let _bus = lock_bus();
+    if let Some(h) = &env.hotplug {
+        set_connected(h, h.connect);
+    }
+    let tv = Tv::open_vendor(&env, VENDOR_LG);
+    // Locals drop in reverse order: this runs after the player stops and
+    // before the TV claims its address again without a vendor ID.
+    let _restore = RestorePlayback(env.playback.clone());
+    let p = Player::start_with(
+        &env,
+        ADAPTER_OSD_NAME,
+        Options::default().with_match_tv_vendor(true),
+    );
+
+    // The kernel broadcasts <Device Vendor ID> once it has claimed the
+    // address again. vivid may hand out the next playback address (8) on a
+    // claim made right after 4 was dropped.
+    let lg = [0x00, 0xe0, 0x91];
+    let m = tv.expect_where("<Device Vendor ID> from the playback device", |m| {
+        m.initiator != TV
+            && m.destination == LogicalAddr::BROADCAST
+            && m.opcode == Some(Opcode::DeviceVendorId)
+            && m.operands == lg
+    });
+    let la = playback_log_addrs_now(&env);
+    assert!(
+        la.vendor_id == VENDOR_LG && la.num_log_addrs == 1 && la.log_addr[0] == m.initiator.get(),
+        "playback log addrs: vendor {:#x}, {} addresses, first {}; want LG at {}",
+        la.vendor_id,
+        la.num_log_addrs,
+        la.log_addr[0],
+        m.initiator
+    );
+
+    // The device carries on at its (possibly new) address.
+    let deadline = Instant::now() + TIMEOUT;
+    while p.device.state().logical != m.initiator {
+        assert!(
+            Instant::now() < deadline,
+            "adapter state {:?}, want logical {}",
+            p.device.state(),
+            m.initiator
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sync_at(&tv, m.initiator);
+    for ev in p.events.try_iter() {
+        assert!(
+            !matches!(ev, Event::Connected | Event::Disconnected),
+            "re-claim reported {ev:?}"
+        );
+    }
+    assert_eq!(p.device.tv_vendor_id(), Some(VENDOR_LG));
+    // And the LG handshake now reaches it.
+    tv.send(Opcode::VendorCommand, m.initiator, &[0x01]);
+    let ack = tv.expect(m.initiator, TV, Opcode::VendorCommand);
+    assert_eq!(ack.operands, [0x02, 0x05], "SimpLink init ack");
+    p.finish().unwrap();
 }
 
 #[cfg(feature = "tokio")]

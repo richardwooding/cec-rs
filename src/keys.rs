@@ -186,3 +186,15 @@ code_enum! {
         Back = 0x91 => "Back",
     }
 }
+
+impl Key {
+    /// libcec's name for 0x10, the same key as [`Key::MediaTopMenu`] (it
+    /// displays as `MediaTopMenu`). A Toshiba TV sends its Top Menu button
+    /// as a vendor command, which arrives as this key (see "TV brands" in
+    /// the README).
+    pub const TOP_MENU: Key = Key::MediaTopMenu;
+    /// libcec's name for 0x11, the same key as [`Key::MediaContextMenu`]
+    /// (it displays as `MediaContextMenu`). A Toshiba TV sends its DVD Menu
+    /// button as a vendor command, which arrives as this key.
+    pub const DVD_MENU: Key = Key::MediaContextMenu;
+}

@@ -64,14 +64,7 @@ fn take_warnings() -> Vec<String> {
 
 fn new_device<T: Transport>(t: T, opt: &str) -> Device<T> {
     let (tx, _rx) = mpsc::sync_channel(1);
-    Device::new(
-        t,
-        Options {
-            osd_name: opt.into(),
-            ..Options::default()
-        },
-        tx,
-    )
+    Device::new(t, Options::default().with_osd_name(opt), tx)
 }
 
 /// The transport in a resolution test case.
